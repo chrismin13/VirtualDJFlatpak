@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.virtualdj.VirtualDJ</id>
+  <name>VirtualDJ</name>
+  <summary>DJ mixing software (Windows version via Wine)</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <description>
+    <p>
+      Unofficial wrapper that downloads the official VirtualDJ installer from
+      virtualdj.com on first launch and runs it with Wine, DXVK and VKD3D-Proton.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.virtualdj.VirtualDJ.desktop</launchable>
+  <url type="homepage">https://www.virtualdj.com/</url>
+  <content_rating type="oars-1.1"/>
+</component>

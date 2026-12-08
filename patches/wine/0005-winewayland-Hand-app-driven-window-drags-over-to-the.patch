@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Thu, 29 Oct 2026 03:05:20 +0200
+Subject: [PATCH] winewayland: Hand app-driven window drags over to the
+ compositor.
+
+Apps with their own title bars move their window with SetWindowPos while the
+user drags it. On Wayland the window doesn't actually move, so the app keeps
+moving it further and Wine's idea of the window position runs away.
+
+When a toplevel is moved without resizing while a button is held on it,
+start an interactive xdg_toplevel move instead, and end the app's own drag
+since the compositor consumes the button release.
+---
+ dlls/winewayland.drv/window.c | 59 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 0f0fedd..81ad507 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -30,6 +30,7 @@
+ #include "ntstatus.h"
+ 
+ #include "waylanddrv.h"
++#include "wine/server.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -436,6 +437,40 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+ /***********************************************************************
+  *           WAYLAND_WindowPosChanged
+  */
++/***********************************************************************
++ *          wayland_surface_begin_app_move
++ *
++ * Apps with their own title bars move their window themselves (SetWindowPos)
++ * while the user drags it. Wayland clients can't position their windows, so
++ * hand the drag over to the compositor instead, once per button press.
++ */
++static void wayland_surface_begin_app_move(struct wayland_surface *surface, uint32_t button_serial)
++{
++    static uint32_t last_serial;
++    INPUT input = {0};
++
++    if (button_serial == last_serial) return;
++    last_serial = button_serial;
++
++    TRACE("hwnd=%p serial=%u\n", surface->hwnd, button_serial);
++
++    pthread_mutex_lock(&process_wayland.seat.mutex);
++    if (process_wayland.seat.wl_seat)
++        xdg_toplevel_move(surface->xdg_toplevel, process_wayland.seat.wl_seat, button_serial);
++    pthread_mutex_unlock(&process_wayland.seat.mutex);
++    wl_display_flush(process_wayland.wl_display);
++
++    /* The compositor consumes the button release that ends the move, so end
++     * the app's own drag now, or it keeps waiting for the release. */
++    pthread_mutex_lock(&process_wayland.pointer.mutex);
++    process_wayland.pointer.button_serial = 0;
++    pthread_mutex_unlock(&process_wayland.pointer.mutex);
++
++    input.type = INPUT_MOUSE;
++    input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
++    NtUserSendHardwareInput(surface->hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++}
++
+ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                               const struct window_rects *new_rects, struct window_surface *surface)
+ {
+@@ -443,9 +478,19 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     struct wayland_surface *owner_surface;
+     struct wayland_win_data *data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
++    uint32_t button_serial = 0;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+ 
++    /* Read the pointer state before locking win_data, as in WAYLAND_SysCommand. */
++    if (!(swp_flags & SWP_NOMOVE))
++    {
++        pthread_mutex_lock(&process_wayland.pointer.mutex);
++        if (process_wayland.pointer.focused_hwnd == hwnd)
++            button_serial = process_wayland.pointer.button_serial;
++        pthread_mutex_unlock(&process_wayland.pointer.mutex);
++    }
++
+     /* Get the managed state with win_data unlocked, as is_window_managed
+      * may need to query win_data information about other HWNDs and thus
+      * acquire the lock itself internally. */
+@@ -455,6 +500,20 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
+     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
+ 
++    /* A move without resize while a button is held on the window: the app is
++     * following the pointer to drag itself. */
++    if (button_serial && managed && !fullscreen && data->wayland_surface &&
++        wayland_surface_is_toplevel(data->wayland_surface) &&
++        new_rects->window.right - new_rects->window.left ==
++            data->rects.window.right - data->rects.window.left &&
++        new_rects->window.bottom - new_rects->window.top ==
++            data->rects.window.bottom - data->rects.window.top &&
++        (new_rects->window.left != data->rects.window.left ||
++         new_rects->window.top != data->rects.window.top))
++    {
++        wayland_surface_begin_app_move(data->wayland_surface, button_serial);
++    }
++
+     data->rects = *new_rects;
+     data->is_fullscreen = fullscreen;
+     data->resizeable = swp_flags & WINE_SWP_RESIZABLE;
+-- 
+2.56.0
+

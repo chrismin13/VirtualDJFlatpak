@@ -1,0 +1,35 @@
+# Give the logged-in user access to the HID and raw USB interfaces of DJ
+# controllers, so VirtualDJ (under Wine) can use HID mapping, jog wheel
+# displays etc. Plain MIDI controllers work without this.
+#
+# Install:  sudo cp 70-dj-controllers.rules /etc/udev/rules.d/
+#           sudo udevadm control --reload && sudo udevadm trigger
+# then replug the controller. Add your vendor ID (see `lsusb`) if it's missing.
+
+ACTION!="add|change", GOTO="dj_controllers_end"
+SUBSYSTEM!="hidraw|usb", GOTO="dj_controllers_end"
+
+# Pioneer (pre-2015 and Pioneer DJ / AlphaTheta)
+ATTRS{idVendor}=="08e4", TAG+="uaccess"
+ATTRS{idVendor}=="2b73", TAG+="uaccess"
+# Native Instruments
+ATTRS{idVendor}=="17cc", TAG+="uaccess"
+# inMusic: Numark, Akai Professional, Denon DJ, Rane
+ATTRS{idVendor}=="15e4", TAG+="uaccess"
+ATTRS{idVendor}=="09e8", TAG+="uaccess"
+ATTRS{idVendor}=="154e", TAG+="uaccess"
+ATTRS{idVendor}=="13e5", TAG+="uaccess"
+# Hercules (Guillemot)
+ATTRS{idVendor}=="06f8", TAG+="uaccess"
+# Roland
+ATTRS{idVendor}=="0582", TAG+="uaccess"
+# Reloop
+ATTRS{idVendor}=="200c", TAG+="uaccess"
+# Behringer
+ATTRS{idVendor}=="1397", TAG+="uaccess"
+# Allen & Heath
+ATTRS{idVendor}=="22f0", TAG+="uaccess"
+# Novation / Focusrite
+ATTRS{idVendor}=="1235", TAG+="uaccess"
+
+LABEL="dj_controllers_end"

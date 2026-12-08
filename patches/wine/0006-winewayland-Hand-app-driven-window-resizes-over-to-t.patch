@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Thu, 29 Oct 2026 03:14:12 +0200
+Subject: [PATCH 6/7] winewayland: Hand app-driven window resizes over to the
+ compositor.
+
+Same as for moves: apps with their own borders resize their window with
+SetWindowPos while the user drags an edge, moving the origin for the left and
+top edges, which a Wayland client can't do. Start an interactive resize on the
+edges that changed instead.
+---
+ dlls/winewayland.drv/window.c | 60 ++++++++++++++++++++++++-----------
+ 1 file changed, 41 insertions(+), 19 deletions(-)
+
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 81ad507..9b5f9a6 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -438,13 +438,15 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+  *           WAYLAND_WindowPosChanged
+  */
+ /***********************************************************************
+- *          wayland_surface_begin_app_move
++ *          wayland_surface_begin_app_drag
+  *
+- * Apps with their own title bars move their window themselves (SetWindowPos)
+- * while the user drags it. Wayland clients can't position their windows, so
+- * hand the drag over to the compositor instead, once per button press.
++ * Apps with their own title bars and borders move and resize their window
++ * themselves (SetWindowPos) while the user drags it. Wayland clients can't
++ * position their windows, so hand the drag over to the compositor instead,
++ * once per button press. edges is 0 for a move.
+  */
+-static void wayland_surface_begin_app_move(struct wayland_surface *surface, uint32_t button_serial)
++static void wayland_surface_begin_app_drag(struct wayland_surface *surface, uint32_t button_serial,
++                                           enum xdg_toplevel_resize_edge edges)
+ {
+     static uint32_t last_serial;
+     INPUT input = {0};
+@@ -452,15 +454,17 @@ static void wayland_surface_begin_app_move(struct wayland_surface *surface, uint
+     if (button_serial == last_serial) return;
+     last_serial = button_serial;
+ 
+-    TRACE("hwnd=%p serial=%u\n", surface->hwnd, button_serial);
++    TRACE("hwnd=%p serial=%u edges=%#x\n", surface->hwnd, button_serial, edges);
+ 
+     pthread_mutex_lock(&process_wayland.seat.mutex);
+-    if (process_wayland.seat.wl_seat)
++    if (process_wayland.seat.wl_seat && edges)
++        xdg_toplevel_resize(surface->xdg_toplevel, process_wayland.seat.wl_seat, button_serial, edges);
++    else if (process_wayland.seat.wl_seat)
+         xdg_toplevel_move(surface->xdg_toplevel, process_wayland.seat.wl_seat, button_serial);
+     pthread_mutex_unlock(&process_wayland.seat.mutex);
+     wl_display_flush(process_wayland.wl_display);
+ 
+-    /* The compositor consumes the button release that ends the move, so end
++    /* The compositor consumes the button release that ends the drag, so end
+      * the app's own drag now, or it keeps waiting for the release. */
+     pthread_mutex_lock(&process_wayland.pointer.mutex);
+     process_wayland.pointer.button_serial = 0;
+@@ -500,18 +504,36 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
+     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
+ 
+-    /* A move without resize while a button is held on the window: the app is
+-     * following the pointer to drag itself. */
++    /* A move or resize while a button is held on the window: the app is
++     * following the pointer to drag itself or one of its edges. */
+     if (button_serial && managed && !fullscreen && data->wayland_surface &&
+-        wayland_surface_is_toplevel(data->wayland_surface) &&
+-        new_rects->window.right - new_rects->window.left ==
+-            data->rects.window.right - data->rects.window.left &&
+-        new_rects->window.bottom - new_rects->window.top ==
+-            data->rects.window.bottom - data->rects.window.top &&
+-        (new_rects->window.left != data->rects.window.left ||
+-         new_rects->window.top != data->rects.window.top))
+-    {
+-        wayland_surface_begin_app_move(data->wayland_surface, button_serial);
++        wayland_surface_is_toplevel(data->wayland_surface))
++    {
++        const RECT *old = &data->rects.window, *new = &new_rects->window;
++        enum xdg_toplevel_resize_edge edges = 0;
++
++        if (new->right - new->left == old->right - old->left &&
++            new->bottom - new->top == old->bottom - old->top)
++        {
++            if (new->left != old->left || new->top != old->top)
++                wayland_surface_begin_app_drag(data->wayland_surface, button_serial, 0);
++        }
++        /* Restoring from fullscreen when a drag starts is not an edge resize. */
++        else if (!data->is_fullscreen)
++        {
++            if (new->left != old->left) edges |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
++            if (new->right != old->right) edges |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
++            if (new->top != old->top) edges |= XDG_TOPLEVEL_RESIZE_EDGE_TOP;
++            if (new->bottom != old->bottom) edges |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
++
++            /* Both opposite edges moving is not something a border drag does. */
++            if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) && (edges & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT))
++                edges = 0;
++            if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) && (edges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM))
++                edges = 0;
++
++            if (edges) wayland_surface_begin_app_drag(data->wayland_surface, button_serial, edges);
++        }
+     }
+ 
+     data->rects = *new_rects;
+-- 
+2.56.0
+

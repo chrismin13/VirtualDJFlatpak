@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VirtualDJ
+Comment=DJ mixing software (Windows version via Wine)
+Exec=virtualdj
+Icon=com.virtualdj.VirtualDJ
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=dj;mix;turntable;stems;
+StartupWMClass=virtualdj.exe

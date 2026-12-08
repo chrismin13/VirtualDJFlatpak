@@ -1,0 +1,21 @@
+diff --git a/dlls/winealsa.drv/alsamidi.c b/dlls/winealsa.drv/alsamidi.c
+index efd35e6..e5ce05d 100644
+--- a/dlls/winealsa.drv/alsamidi.c
++++ b/dlls/winealsa.drv/alsamidi.c
+@@ -289,6 +289,16 @@ static void port_add(snd_seq_client_info_t* cinfo, snd_seq_port_info_t* pinfo, u
+     unsigned int len;
+     struct midi_dest *dest;
+     struct midi_src *src;
++    const char *client_name = snd_seq_client_info_get_name(cinfo);
++
++    /* Windows has no loopback ports. Apps that probe every port (e.g. DJ software
++     * sending device queries) receive their own output back and treat it as input. */
++    if (!getenv("WINEALSA_SHOW_ALL_MIDI_PORTS") &&
++        (!strcmp(client_name, "Midi Through") || !strncmp(client_name, "PipeWire-", 9)))
++    {
++        TRACE("skipping %d:%s\n", snd_seq_client_info_get_client(cinfo), client_name);
++        return;
++    }
+ 
+     if (cap & SND_SEQ_PORT_CAP_WRITE) {
+         TRACE("OUT (%d:%s:%s:%d:%s:%x)\n",snd_seq_client_info_get_client(cinfo),

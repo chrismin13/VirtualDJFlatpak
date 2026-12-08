@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kagadar <kagadar@users.noreply.gitlab.winehq.org>
+Date: Thu, 29 Oct 2026 02:34:10 +0200
+Subject: [PATCH 3/4] win32u: Do not discard dmPosition in add_modes.
+
+When modes_count == 1, physical is set to *modes, but this is not equivalent
+to *current, which also carries the monitor position. Wayland compositors
+usually report a single mode per output, so every monitor ended up at 0,0.
+
+From upstream merge request !11497 (not yet merged).
+---
+ dlls/win32u/sysparams.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 7095e41..02f7c89 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2218,7 +2218,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
+         modes_count = 1;
+     }
+ 
+-    physical = modes_count == 1 ? *modes : *current;
++    if (current) physical = *current;
+     if (ctx->is_primary) ctx->primary = *current;
+ 
+     detached.dmPelsWidth = 0;
+-- 
+2.56.0
+

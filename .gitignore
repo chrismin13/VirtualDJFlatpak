@@ -1,0 +1,7 @@
+# build output
+build-dir/
+.flatpak-builder/
+# reference sources and run logs (not part of the project)
+ref/
+logs/
+.claude/

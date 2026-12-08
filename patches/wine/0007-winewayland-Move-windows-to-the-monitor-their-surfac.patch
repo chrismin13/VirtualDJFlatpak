@@ -1,0 +1,495 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Thu, 29 Oct 2026 03:15:44 +0200
+Subject: [PATCH] winewayland: Move windows to the monitor their surface
+ entered.
+
+Wayland doesn't report window positions, so when the compositor moves a
+toplevel to another monitor the win32 window stays where it was, and the app
+keeps sizing and maximizing it for the old monitor. Track wl_surface.enter and
+move the win32 window onto the entered monitor.
+---
+ dlls/winewayland.drv/display.c         |  86 ++++++++++---
+ dlls/winewayland.drv/wayland_output.c  |   2 +
+ dlls/winewayland.drv/wayland_surface.c |  71 ++++++++++-
+ dlls/winewayland.drv/waylanddrv.h      |   7 ++
+ dlls/winewayland.drv/window.c          | 165 +++++++++++++++++++++++++
+ 5 files changed, 314 insertions(+), 17 deletions(-)
+
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+index 0cf3619..d5a8276 100644
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -185,6 +185,38 @@ static void output_info_array_arrange_physical_coords(struct wl_array *output_in
+           output_info_cmp_primary_x_y);
+ }
+ 
++/* Fills the array with the outputs, arranged the same way as for the win32
++ * monitors. Must be called with process_wayland.output_mutex held. */
++static void output_info_array_init_locked(struct wl_array *output_info_array)
++{
++    struct wayland_output *output;
++    struct output_info *info;
++
++    wl_array_init(output_info_array);
++
++    wl_list_for_each(output, &process_wayland.output_list, link)
++    {
++        if (!output->current.current_mode) continue;
++        info = wl_array_add(output_info_array, sizeof(*info));
++        if (info) info->output = &output->current;
++    }
++
++    output_info_array_arrange_physical_coords(output_info_array);
++}
++
++static void output_info_get_monitor_rect(struct output_info *info, struct output_info *primary,
++                                         RECT *rect)
++{
++    SetRect(rect, info->x - primary->x, info->y - primary->y,
++            info->x - primary->x + info->output->current_mode->width,
++            info->y - primary->y + info->output->current_mode->height);
++}
++
++static inline struct wayland_output *wayland_output_from_info(struct output_info *info)
++{
++    return CONTAINING_RECORD(info->output, struct wayland_output, current);
++}
++
+ /**********************************************************************
+  *          wayland_output_from_rect_locked
+  *
+@@ -194,42 +226,64 @@ static void output_info_array_arrange_physical_coords(struct wl_array *output_in
+  */
+ struct wl_output *wayland_output_from_rect_locked(const RECT *rect)
+ {
+-    struct wayland_output *output;
+     struct output_info *info, *primary = NULL;
+     struct wl_output *ret = NULL;
+     struct wl_array output_info_array;
+     int x = (rect->left + rect->right) / 2, y = (rect->top + rect->bottom) / 2;
++    RECT monitor;
+ 
+-    wl_array_init(&output_info_array);
++    output_info_array_init_locked(&output_info_array);
+ 
+-    wl_list_for_each(output, &process_wayland.output_list, link)
++    wl_array_for_each(info, &output_info_array)
+     {
+-        if (!output->current.current_mode) continue;
+-        info = wl_array_add(&output_info_array, sizeof(*info));
+-        if (info) info->output = &output->current;
++        if (!primary) primary = info;
++        output_info_get_monitor_rect(info, primary, &monitor);
++        if (x >= monitor.left && x < monitor.right && y >= monitor.top && y < monitor.bottom)
++        {
++            ret = wayland_output_from_info(info)->wl_output;
++            break;
++        }
+     }
+ 
+-    /* Same arrangement as the one used for the win32 monitors. */
+-    output_info_array_arrange_physical_coords(&output_info_array);
++    wl_array_release(&output_info_array);
++
++    return ret;
++}
++
++/**********************************************************************
++ *          wayland_output_get_info
++ *
++ * Gets the win32 monitor rect and Wayland logical size of the output
++ * with the given global id.
++ */
++BOOL wayland_output_get_info(uint32_t global_id, RECT *rect, int *logical_w, int *logical_h)
++{
++    struct output_info *info, *primary = NULL;
++    struct wl_array output_info_array;
++    BOOL found = FALSE;
++
++    pthread_mutex_lock(&process_wayland.output_mutex);
++
++    output_info_array_init_locked(&output_info_array);
+ 
+     wl_array_for_each(info, &output_info_array)
+     {
+-        int left, top;
+-
+         if (!primary) primary = info;
+-        left = info->x - primary->x;
+-        top = info->y - primary->y;
+-        if (x >= left && x < left + info->output->current_mode->width &&
+-            y >= top && y < top + info->output->current_mode->height)
++        if (wayland_output_from_info(info)->global_id == global_id)
+         {
+-            ret = CONTAINING_RECORD(info->output, struct wayland_output, current)->wl_output;
++            if (rect) output_info_get_monitor_rect(info, primary, rect);
++            if (logical_w) *logical_w = info->output->logical_w;
++            if (logical_h) *logical_h = info->output->logical_h;
++            found = TRUE;
+             break;
+         }
+     }
+ 
+     wl_array_release(&output_info_array);
+ 
+-    return ret;
++    pthread_mutex_unlock(&process_wayland.output_mutex);
++
++    return found;
+ }
+ 
+ static void wayland_add_device_gpu(const struct gdi_device_manager *device_manager,
+diff --git a/dlls/winewayland.drv/wayland_output.c b/dlls/winewayland.drv/wayland_output.c
+index f76881a..7e7fcdf 100644
+--- a/dlls/winewayland.drv/wayland_output.c
++++ b/dlls/winewayland.drv/wayland_output.c
+@@ -191,6 +191,7 @@ static void wayland_output_done(struct wayland_output *output)
+     }
+ 
+     maybe_init_display_devices();
++    if (process_wayland.initialized) wayland_windows_notify_output_changed();
+ }
+ 
+ static void output_handle_geometry(void *data, struct wl_output *wl_output,
+@@ -379,6 +380,7 @@ void wayland_output_destroy(struct wayland_output *output)
+     free(output);
+ 
+     maybe_init_display_devices();
++    if (process_wayland.initialized) wayland_windows_notify_output_changed();
+ }
+ 
+ /**********************************************************************
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index b32a43f..913fee9 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -266,6 +266,74 @@ static const struct wp_fractional_scale_v1_listener wp_fractional_scale_listener
+     wp_fractional_scale_handle_scale
+ };
+ 
++static void wl_surface_handle_enter(void *data, struct wl_surface *wl_surface,
++                                    struct wl_output *wl_output)
++{
++    struct wayland_output *output = wl_output ? wl_output_get_user_data(wl_output) : NULL;
++    struct wayland_win_data *win_data;
++    struct wayland_surface *surface;
++    BOOL should_post = FALSE;
++    HWND hwnd = data;
++    unsigned int i;
++
++    if (!output) return;
++
++    TRACE("hwnd=%p output=%s\n", hwnd, output->current.name);
++
++    if (!(win_data = wayland_win_data_get(hwnd))) return;
++    if ((surface = win_data->wayland_surface) && surface->wl_surface == wl_surface)
++    {
++        for (i = 0; i < surface->output_count; i++)
++            if (surface->output_ids[i] == output->global_id) break;
++        if (i == surface->output_count && surface->output_count < WAYLAND_SURFACE_MAX_OUTPUTS)
++            surface->output_ids[surface->output_count++] = output->global_id;
++        should_post = wayland_surface_is_toplevel(surface);
++    }
++    wayland_win_data_release(win_data);
++
++    /* Let the window thread update the win32 position, as SetWindowPos isn't
++     * safe from the Wayland event dispatch thread. */
++    if (should_post) NtUserPostMessage(hwnd, WM_WAYLAND_OUTPUT_CHANGED, 0, 0);
++}
++
++static void wl_surface_handle_leave(void *data, struct wl_surface *wl_surface,
++                                    struct wl_output *wl_output)
++{
++    struct wayland_output *output = wl_output ? wl_output_get_user_data(wl_output) : NULL;
++    struct wayland_win_data *win_data;
++    struct wayland_surface *surface;
++    BOOL should_post = FALSE;
++    HWND hwnd = data;
++    unsigned int i;
++
++    if (!output) return;
++
++    TRACE("hwnd=%p output=%s\n", hwnd, output->current.name);
++
++    if (!(win_data = wayland_win_data_get(hwnd))) return;
++    if ((surface = win_data->wayland_surface) && surface->wl_surface == wl_surface)
++    {
++        for (i = 0; i < surface->output_count; i++)
++        {
++            if (surface->output_ids[i] == output->global_id)
++            {
++                surface->output_ids[i] = surface->output_ids[--surface->output_count];
++                break;
++            }
++        }
++        should_post = wayland_surface_is_toplevel(surface);
++    }
++    wayland_win_data_release(win_data);
++
++    if (should_post) NtUserPostMessage(hwnd, WM_WAYLAND_OUTPUT_CHANGED, 0, 0);
++}
++
++static const struct wl_surface_listener wl_surface_listener =
++{
++    wl_surface_handle_enter,
++    wl_surface_handle_leave,
++};
++
+ /**********************************************************************
+  *          wayland_surface_create
+  *
+@@ -291,7 +359,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
+         ERR("Failed to create wl_surface Wayland surface\n");
+         goto err;
+     }
+-    wl_surface_set_user_data(surface->wl_surface, hwnd);
++    wl_surface_add_listener(surface->wl_surface, &wl_surface_listener, hwnd);
+ 
+     surface->wp_viewport =
+         wp_viewporter_get_viewport(process_wayland.wp_viewporter,
+@@ -568,6 +636,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+ 
+     surface->content_width = 0;
+     surface->content_height = 0;
++    surface->output_count = 0;
+ 
+     wl_display_flush(process_wayland.wl_display);
+ }
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index a660176..ca0c9fb 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -71,6 +71,7 @@ enum wayland_window_message
+     WM_WAYLAND_INIT_DISPLAY_DEVICES = WM_WINE_FIRST_DRIVER_MSG,
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_SET_FOREGROUND,
++    WM_WAYLAND_OUTPUT_CHANGED,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -276,6 +277,8 @@ struct wayland_shm_buffer
+     HRGN damage_region;
+ };
+ 
++#define WAYLAND_SURFACE_MAX_OUTPUTS 16
++
+ struct wayland_surface
+ {
+     HWND hwnd;
+@@ -308,6 +311,8 @@ struct wayland_surface
+     struct wayland_window_config window;
+     int content_width, content_height;
+     HCURSOR hcursor;
++    uint32_t output_ids[WAYLAND_SURFACE_MAX_OUTPUTS];
++    unsigned int output_count;
+ };
+ 
+ /**********************************************************************
+@@ -324,6 +329,8 @@ BOOL wayland_output_create(uint32_t id, uint32_t version);
+ void wayland_output_destroy(struct wayland_output *output);
+ void wayland_output_use_xdg_extension(struct wayland_output *output);
+ struct wl_output *wayland_output_from_rect_locked(const RECT *rect);
++BOOL wayland_output_get_info(uint32_t global_id, RECT *rect, int *logical_w, int *logical_h);
++void wayland_windows_notify_output_changed(void);
+ 
+ /**********************************************************************
+  *          Wayland surface
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 9b5f9a6..12bf464 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -558,6 +558,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     wayland_win_data_release(data);
+ }
+ 
++static void wayland_window_update_output(HWND hwnd);
++
+ static void wayland_configure_window(HWND hwnd)
+ {
+     struct wayland_surface *surface;
+@@ -694,11 +696,171 @@ static void wayland_configure_window(HWND hwnd)
+     }
+ 
+     NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
++    wayland_window_update_output(hwnd);
+ }
+ 
+ /**********************************************************************
+  *           WAYLAND_WindowMessage
+  */
++void wayland_windows_notify_output_changed(void)
++{
++    struct wayland_win_data *data;
++    HWND hwnds[64];
++    unsigned int i, count = 0;
++
++    pthread_mutex_lock(&win_data_mutex);
++    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
++    {
++        if (data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface) &&
++            data->wayland_surface->output_count && count < ARRAY_SIZE(hwnds))
++        {
++            hwnds[count++] = data->hwnd;
++        }
++    }
++    pthread_mutex_unlock(&win_data_mutex);
++
++    for (i = 0; i < count; i++)
++        NtUserPostMessage(hwnds[i], WM_WAYLAND_OUTPUT_CHANGED, 0, 0);
++}
++
++/***********************************************************************
++ *          wayland_window_update_output
++ *
++ * Wayland doesn't tell us where windows are, only which outputs they are on.
++ * When the compositor moves a toplevel to another monitor, move the win32
++ * window there too, so the app sizes and maximizes it for the right monitor.
++ */
++static void wayland_window_update_output(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    uint32_t output_ids[WAYLAND_SURFACE_MAX_OUTPUTS];
++    unsigned int i, output_count = 0;
++    RECT rect, target_monitor = {0};
++    BOOL toplevel = FALSE, fullscreen = FALSE, has_fs_conf = FALSE, has_target = FALSE;
++    int conf_w = 0, conf_h = 0;
++    int cx, cy, x, y, dx, dy;
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
++    {
++        struct wayland_surface_config *conf;
++
++        toplevel = TRUE;
++        rect = data->rects.window;
++        output_count = surface->output_count;
++        memcpy(output_ids, surface->output_ids, output_count * sizeof(*output_ids));
++
++        if (surface->processing.serial) conf = &surface->processing;
++        else if (surface->requested.serial) conf = &surface->requested;
++        else conf = &surface->current;
++
++        has_fs_conf = !!(conf->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN);
++        fullscreen = data->is_fullscreen || has_fs_conf;
++        if (has_fs_conf)
++        {
++            conf_w = conf->rect.right - conf->rect.left;
++            conf_h = conf->rect.bottom - conf->rect.top;
++        }
++    }
++    wayland_win_data_release(data);
++
++    if (!toplevel || !output_count) return;
++
++    /* For fullscreen windows, wait until the compositor confirms fullscreen
++     * and provides its output size before moving based on wl_surface.enter. */
++    if (fullscreen && !has_fs_conf) return;
++
++    cx = (rect.left + rect.right) / 2;
++    cy = (rect.top + rect.bottom) / 2;
++
++    for (i = 0; i < output_count; i++)
++    {
++        RECT monitor;
++        int lw = 0, lh = 0;
++
++        if (!wayland_output_get_info(output_ids[i], &monitor, &lw, &lh)) continue;
++
++        /* If the surface is still on the monitor its win32 rect is on, don't
++         * move it just because it overlaps or grazes another output. */
++        if (cx >= monitor.left && cx < monitor.right && cy >= monitor.top && cy < monitor.bottom)
++            return;
++
++        /* For fullscreen windows, only follow an output whose logical size
++         * matches the compositor's fullscreen configure, so a transient enter
++         * on another output doesn't resize it to the wrong monitor. */
++        if (fullscreen && conf_w > 0 && conf_h > 0 &&
++            (abs(lw - conf_w) > 2 || abs(lh - conf_h) > 2))
++            continue;
++
++        if (!has_target)
++        {
++            target_monitor = monitor;
++            has_target = TRUE;
++        }
++    }
++
++    if (!has_target) return;
++
++    TRACE("hwnd=%p rect=%s monitor=%s fullscreen=%d\n", hwnd, wine_dbgstr_rect(&rect),
++          wine_dbgstr_rect(&target_monitor), fullscreen);
++
++    if (fullscreen)
++    {
++        x = target_monitor.left;
++        y = target_monitor.top;
++        NtUserSetWindowPos(hwnd, 0, x, y, target_monitor.right - target_monitor.left,
++                           target_monitor.bottom - target_monitor.top, SWP_NOZORDER | SWP_NOACTIVATE);
++    }
++    else
++    {
++        x = target_monitor.left + max(0, (target_monitor.right - target_monitor.left - (rect.right - rect.left)) / 2);
++        y = target_monitor.top + max(0, (target_monitor.bottom - target_monitor.top - (rect.bottom - rect.top)) / 2);
++        NtUserSetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
++    }
++
++    /* Keep owned popup windows (Wayland subsurfaces positioned relative to
++     * their owner) on the same monitor as their owner. */
++    dx = x - rect.left;
++    dy = y - rect.top;
++    if (dx || dy)
++    {
++        HWND *list = build_hwnd_list();
++        DWORD tid = GetCurrentThreadId();
++        if (list)
++        {
++            for (i = 0; list[i] != HWND_BOTTOM; i++)
++            {
++                struct wayland_win_data *child_data;
++                RECT child_rect;
++
++                if (list[i] == hwnd) break; /* owned popups are always above owner */
++                if (NtUserGetWindowRelative(list[i], GW_OWNER) != hwnd) continue;
++                if (NtUserGetWindowThread(list[i], NULL) != tid) continue;
++                if (!(child_data = wayland_win_data_get(list[i]))) continue;
++                child_rect = child_data->rects.window;
++                wayland_win_data_release(child_data);
++
++                int child_w = child_rect.right - child_rect.left;
++                int child_h = child_rect.bottom - child_rect.top;
++                int child_x = child_rect.left + dx;
++                int child_y = child_rect.top + dy;
++
++                if (child_x + child_w > target_monitor.right)
++                    child_x = max(target_monitor.left, target_monitor.right - child_w);
++                if (child_x < target_monitor.left) child_x = target_monitor.left;
++                if (child_y + child_h > target_monitor.bottom)
++                    child_y = max(target_monitor.top, target_monitor.bottom - child_h);
++                if (child_y < target_monitor.top) child_y = target_monitor.top;
++
++                NtUserSetWindowPos(list[i], 0, child_x, child_y,
++                                   0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
++            }
++            free(list);
++        }
++    }
++}
++
+ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
+     switch (msg)
+@@ -712,6 +874,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_SET_FOREGROUND:
+         NtUserSetForegroundWindowInternal(hwnd);
+         return 0;
++    case WM_WAYLAND_OUTPUT_CHANGED:
++        wayland_window_update_output(hwnd);
++        return 0;
+     default:
+         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
+         return 0;
+-- 
+2.56.0
+

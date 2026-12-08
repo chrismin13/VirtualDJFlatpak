@@ -1,0 +1,59 @@
+diff --git a/dlls/kernel32/kernel32.spec b/dlls/kernel32/kernel32.spec
+index 5c2501c..b0b5745 100644
+--- a/dlls/kernel32/kernel32.spec
++++ b/dlls/kernel32/kernel32.spec
+@@ -1008,6 +1008,7 @@
+ @ stdcall -import IsDBCSLeadByte(long)
+ @ stdcall -import IsDBCSLeadByteEx(long long)
+ @ stdcall -import IsDebuggerPresent()
++@ stdcall -import IsEnclaveTypeSupported(long)
+ @ stub -i386 IsLSCallback
+ @ stdcall -import IsNLSDefinedString(long long ptr wstr long)
+ @ stdcall -import IsNormalizedString(long wstr long)
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index 28c5376..3c29690 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -900,7 +900,7 @@
+ @ stdcall IsDebuggerPresent()
+ # @ stub IsDeveloperModeEnabled
+ # @ stub IsDeveloperModePolicyApplied
+-# @ stub IsEnclaveTypeSupported
++@ stdcall IsEnclaveTypeSupported(long)
+ # @ stub IsGlobalizationUserSettingsKeyRedirected
+ @ stdcall IsInternetESCEnabled()
+ @ stdcall IsNLSDefinedString(long long ptr wstr long)
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index c0a3d65..591bc37 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -704,6 +704,17 @@ BOOL WINAPI IsBadStringPtrA( LPCSTR str, UINT_PTR max )
+ }
+ 
+ 
++/***********************************************************************
++ *             IsEnclaveTypeSupported   (kernelbase.@)
++ */
++BOOL WINAPI IsEnclaveTypeSupported( DWORD type )
++{
++    FIXME( "(%#lx): stub\n", type );
++    SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++
+ /* IsBadStringPtrW replacement for kernelbase, to catch exception in debug traces. */
+ BOOL WINAPI IsBadStringPtrW( LPCWSTR str, UINT_PTR max )
+ {
+diff --git a/include/winbase.h b/include/winbase.h
+index 0213b40..7b5ed2c 100644
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -2130,6 +2130,7 @@ WINBASEAPI BOOL        WINAPI IsBadStringPtrA(LPCSTR,UINT_PTR);
+ WINBASEAPI BOOL        WINAPI IsBadStringPtrW(LPCWSTR,UINT_PTR);
+ #define                       IsBadStringPtr WINELIB_NAME_AW(IsBadStringPtr)
+ WINBASEAPI BOOL        WINAPI IsBadWritePtr(LPVOID,UINT_PTR);
++WINBASEAPI BOOL        WINAPI IsEnclaveTypeSupported(DWORD);
+ WINBASEAPI BOOL        WINAPI IsDebuggerPresent(void);
+ WINBASEAPI BOOL        WINAPI IsSystemResumeAutomatic(void);
+ WINADVAPI  BOOL        WINAPI IsTextUnicode(LPCVOID,INT,LPINT);

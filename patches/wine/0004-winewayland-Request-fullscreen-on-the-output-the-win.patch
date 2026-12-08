@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Thu, 29 Oct 2026 02:34:53 +0200
+Subject: [PATCH 4/4] winewayland: Request fullscreen on the output the window
+ is on.
+
+Passing a NULL output lets the compositor pick one, so a window sized to cover
+a given monitor can end up fullscreen on another monitor with a different
+size. Pick the output whose monitor contains the center of the window.
+---
+ dlls/winewayland.drv/display.c    | 47 +++++++++++++++++++++++++++++++
+ dlls/winewayland.drv/waylanddrv.h |  1 +
+ dlls/winewayland.drv/window.c     |  7 ++++-
+ 3 files changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+index 1d46d64..0cf3619 100644
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -185,6 +185,53 @@ static void output_info_array_arrange_physical_coords(struct wl_array *output_in
+           output_info_cmp_primary_x_y);
+ }
+ 
++/**********************************************************************
++ *          wayland_output_from_rect_locked
++ *
++ * Returns the wl_output of the monitor containing the center of the given
++ * rect (in win32 virtual screen coordinates), or NULL if there is none.
++ * Must be called with process_wayland.output_mutex held.
++ */
++struct wl_output *wayland_output_from_rect_locked(const RECT *rect)
++{
++    struct wayland_output *output;
++    struct output_info *info, *primary = NULL;
++    struct wl_output *ret = NULL;
++    struct wl_array output_info_array;
++    int x = (rect->left + rect->right) / 2, y = (rect->top + rect->bottom) / 2;
++
++    wl_array_init(&output_info_array);
++
++    wl_list_for_each(output, &process_wayland.output_list, link)
++    {
++        if (!output->current.current_mode) continue;
++        info = wl_array_add(&output_info_array, sizeof(*info));
++        if (info) info->output = &output->current;
++    }
++
++    /* Same arrangement as the one used for the win32 monitors. */
++    output_info_array_arrange_physical_coords(&output_info_array);
++
++    wl_array_for_each(info, &output_info_array)
++    {
++        int left, top;
++
++        if (!primary) primary = info;
++        left = info->x - primary->x;
++        top = info->y - primary->y;
++        if (x >= left && x < left + info->output->current_mode->width &&
++            y >= top && y < top + info->output->current_mode->height)
++        {
++            ret = CONTAINING_RECORD(info->output, struct wayland_output, current)->wl_output;
++            break;
++        }
++    }
++
++    wl_array_release(&output_info_array);
++
++    return ret;
++}
++
+ static void wayland_add_device_gpu(const struct gdi_device_manager *device_manager,
+                                    void *param)
+ {
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1cb525b..a660176 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -323,6 +323,7 @@ BOOL wayland_process_init(void);
+ BOOL wayland_output_create(uint32_t id, uint32_t version);
+ void wayland_output_destroy(struct wayland_output *output);
+ void wayland_output_use_xdg_extension(struct wayland_output *output);
++struct wl_output *wayland_output_from_rect_locked(const RECT *rect);
+ 
+ /**********************************************************************
+  *          Wayland surface
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 270fdfb..0f0fedd 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -277,7 +277,12 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
+         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+            !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+         {
+-            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, NULL);
++            /* Go fullscreen on the monitor the window covers, rather than
++             * wherever the compositor happens to place it. */
++            pthread_mutex_lock(&process_wayland.output_mutex);
++            xdg_toplevel_set_fullscreen(surface->xdg_toplevel,
++                                        wayland_output_from_rect_locked(&surface->window.rect));
++            pthread_mutex_unlock(&process_wayland.output_mutex);
+         }
+         if (surface->window.minimized)
+         {
+-- 
+2.56.0
+

@@ -1,0 +1,141 @@
+# Unofficial Flatpak wrapper for VirtualDJ (Windows build) running on Wine.
+#
+# Nothing proprietary is bundled: on first launch the official installer is
+# downloaded from virtualdj.com and installed into the app's own Wine prefix.
+id: com.virtualdj.VirtualDJ
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.mingw-w64
+command: virtualdj
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  # GPU (DXVK/VKD3D-Proton), ALSA MIDI (/dev/snd), HID controllers (/dev/hidraw*)
+  # and raw USB devices (/dev/bus/usb) for controllers with screens etc.
+  - --device=all
+  # PipeWire's JACK interface, used by WineASIO
+  - --filesystem=xdg-run/pipewire-0
+  # Music libraries, the VirtualDJ home folder (Documents/VirtualDJ) and
+  # USB sticks / external drives
+  - --filesystem=xdg-music
+  - --filesystem=xdg-documents
+  - --filesystem=xdg-download
+  - --filesystem=xdg-videos
+  - --filesystem=/run/media
+  - --filesystem=/media
+  - --filesystem=/mnt
+  - --system-talk-name=org.freedesktop.UDisks2
+  - --talk-name=org.freedesktop.Notifications
+  - --env=WINEDEBUG=-all
+
+build-options:
+  append-path: /usr/lib/sdk/mingw-w64/bin
+
+cleanup:
+  - /include
+  - /share/man
+  - /lib/wine/*/*.a
+  - /lib/wine/*/*.def
+
+modules:
+  # Development release: its Wayland driver has per-monitor fractional scaling.
+  # 64-bit only: VirtualDJ is x64-only, and this halves the build
+  - name: wine
+    config-opts:
+      - --libdir=/app/lib
+      - --enable-win64
+      - --disable-winemenubuilder
+      - --disable-tests
+      - --without-capi
+      - --without-cups
+      - --without-krb5
+      - --without-oss
+      - --without-sane
+    make-install-args:
+      - LDCONFIG=/bin/true
+      - UPDATE_DESKTOP_DATABASE=/bin/true
+      - INSTALL_PROGRAM_FLAGS=-s
+    # No -g: debug info makes the parallel build need far more RAM
+    build-options:
+      no-debuginfo: true
+      cflags: -O2 -pipe
+      cflags-override: true
+      env:
+        CROSSCFLAGS: -O2 -pipe
+        # flatpak-builder --ccache only wraps the host compiler; most of Wine
+        # is built with the mingw cross compiler (see build.sh)
+        x86_64_CC: ccache x86_64-w64-mingw32-gcc
+    sources:
+      - type: archive
+        url: https://dl.winehq.org/wine/source/11.x/wine-11.20.tar.xz
+        sha256: eac8ca448f9c0087f963026b4dc276d1e2b7fbb64056edc093e59bbb7e56fe28
+      - type: patch
+        paths:
+          - patches/wine/0001-kernelbase-Add-IsEnclaveTypeSupported-stub.patch
+          - patches/wine/0002-winealsa-Hide-loopback-MIDI-sequencer-clients.patch
+          - patches/wine/0003-win32u-Do-not-discard-dmPosition-in-add_modes.patch
+          - patches/wine/0004-winewayland-Request-fullscreen-on-the-output-the-win.patch
+          - patches/wine/0005-winewayland-Hand-app-driven-window-drags-over-to-the.patch
+          - patches/wine/0006-winewayland-Hand-app-driven-window-resizes-over-to-t.patch
+          - patches/wine/0007-winewayland-Move-windows-to-the-monitor-their-surfac.patch
+
+  # ASIO driver that talks to PipeWire through its JACK API
+  - name: wineasio
+    buildsystem: simple
+    build-commands:
+      - make 64 PREFIX=/app WINEBUILD_INCLUDEDIR=/app/include/wine/windows WINEBUILD_LIBDIR=/app/lib/wine/x86_64-unix
+        CFLAGS="-I/app/include/wine"
+      - install -Dm755 build64/wineasio64.dll.so /app/lib/wine/x86_64-unix/wineasio64.dll.so
+      # the stub's internal name is wineasio.dll, which is what the loader looks for
+      - ln -s wineasio64.dll.so /app/lib/wine/x86_64-unix/wineasio.dll.so
+      - install -Dm644 build64/wineasio64.dll /app/lib/wine/x86_64-windows/wineasio64.dll
+    build-options:
+      no-debuginfo: true
+    sources:
+      - type: archive
+        url: https://github.com/wineasio/wineasio/releases/download/v1.3.0/wineasio-1.3.0.tar.gz
+        sha256: f8bf74c871233f65e5befecc7b4f2629f2566f84e951e363af0ad51eae516a4c
+
+  - name: dxvk
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 -t /app/share/virtualdj-flatpak/dxvk x64/*.dll
+    sources:
+      - type: archive
+        url: https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz
+        sha256: 40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608
+
+  - name: vkd3d-proton
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 -t /app/share/virtualdj-flatpak/vkd3d-proton x64/*.dll
+    sources:
+      - type: archive
+        url: https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.0.1/vkd3d-proton-3.0.1.tar.zst
+        sha256: 3cf2315522af5e43605ef6d3c41dad91387040bf97199934f3f7ab76caaa2f0c
+
+  - name: virtualdj-launcher
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 virtualdj.sh /app/bin/virtualdj
+      - install -Dm644 -t /app/share/virtualdj-flatpak wine-fixes.reg
+      - install -Dm644 com.virtualdj.VirtualDJ.desktop -t /app/share/applications
+      - install -Dm644 com.virtualdj.VirtualDJ.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 com.virtualdj.VirtualDJ.metainfo.xml -t /app/share/metainfo
+    sources:
+      - type: file
+        path: launcher/virtualdj.sh
+      - type: file
+        path: data/wine-fixes.reg
+      - type: file
+        path: data/com.virtualdj.VirtualDJ.desktop
+      - type: file
+        path: data/com.virtualdj.VirtualDJ.svg
+      - type: file
+        path: data/com.virtualdj.VirtualDJ.metainfo.xml
