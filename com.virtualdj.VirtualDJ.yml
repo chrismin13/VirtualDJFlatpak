@@ -86,6 +86,10 @@ modules:
           - patches/wine/0007-winewayland-Move-windows-to-the-monitor-their-surfac.patch
           - patches/wine/0008-msi-Fail-instead-of-hanging-when-custom-action-serve.patch
           - patches/wine/0009-dwrite-Ignore-embedded-bitmaps-for-scalable-fonts.patch
+          - patches/wine/0010-winewayland-Add-touch-input-support.patch
+          - patches/wine/0011-win32u-Implement-WM_TOUCH-support.patch
+          - patches/wine/0012-winewayland-Do-not-enable-text-input-unconditionally.patch
+          - patches/wine/0013-winewayland-Do-not-call-update_client_surfaces-under-win_data_mutex.patch
 
   # ASIO driver that talks to PipeWire through its JACK API
   - name: wineasio
@@ -125,7 +129,9 @@ modules:
   - name: virtualdj-launcher
     buildsystem: simple
     build-commands:
+      - x86_64-w64-mingw32-gcc -O2 -mwindows -s tabtip.c -o TabTip.exe -luser32
       - install -Dm755 virtualdj.sh /app/bin/virtualdj
+      - install -Dm755 -t /app/share/virtualdj-flatpak TabTip.exe
       - install -Dm644 -t /app/share/virtualdj-flatpak wine-fixes.reg
       - install -Dm644 fontconfig.conf /app/etc/fonts/local.conf
       - install -Dm644 com.virtualdj.VirtualDJ.desktop -t /app/share/applications
@@ -134,6 +140,8 @@ modules:
     sources:
       - type: file
         path: launcher/virtualdj.sh
+      - type: file
+        path: launcher/tabtip.c
       - type: file
         path: data/wine-fixes.reg
       - type: file

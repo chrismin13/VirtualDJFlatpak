@@ -1,0 +1,847 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Wed, 9 Dec 2026 12:46:00 +0200
+Subject: [PATCH] win32u: Implement WM_TOUCH support and fix pointer touch coordinates.
+
+Implement RegisterTouchWindow, UnregisterTouchWindow, IsTouchWindow,
+GetTouchInputInfo, and CloseTouchInputHandle via win32u syscalls, and
+translate unhandled WM_POINTERDOWN/UPDATE/UP touch messages in DefWindowProc
+into WM_TOUCH multi-touch snapshots for registered windows.
+
+Also fix pointer touch coordinate decoding in wineserver and winex11.drv for
+multi-monitor virtual screen origins, convert WM_POINTER* lParam coordinates
+to window DPI in process_pointer_message, and tag touch-promoted mouse
+messages with the Windows touch extra-info signature (0xff515780).
+---
+diff --git a/dlls/user32/input.c b/dlls/user32/input.c
+index 051f4e4..4f94b4b 100644
+--- a/dlls/user32/input.c
++++ b/dlls/user32/input.c
+@@ -646,9 +646,7 @@ LRESULT WINAPI DefRawInputProc( RAWINPUT **data, INT data_count, UINT header_siz
+  */
+ BOOL WINAPI CloseTouchInputHandle( HTOUCHINPUT handle )
+ {
+-    FIXME( "handle %p stub!\n", handle );
+-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    return NtUserCloseTouchInputHandle( handle );
+ }
+ 
+ /*****************************************************************************
+@@ -656,9 +654,7 @@ BOOL WINAPI CloseTouchInputHandle( HTOUCHINPUT handle )
+  */
+ BOOL WINAPI GetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *ptr, int size )
+ {
+-    FIXME( "handle %p, count %u, ptr %p, size %u stub!\n", handle, count, ptr, size );
+-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    return NtUserGetTouchInputInfo( handle, count, ptr, size );
+ }
+ 
+ /**********************************************************************
+@@ -666,8 +662,7 @@ BOOL WINAPI GetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *ptr,
+  */
+ BOOL WINAPI IsTouchWindow( HWND hwnd, ULONG *flags )
+ {
+-    FIXME( "hwnd %p, flags %p stub!\n", hwnd, flags );
+-    return FALSE;
++    return NtUserIsTouchWindow( hwnd, flags );
+ }
+ 
+ /*****************************************************************************
+@@ -675,8 +670,7 @@ BOOL WINAPI IsTouchWindow( HWND hwnd, ULONG *flags )
+  */
+ BOOL WINAPI RegisterTouchWindow( HWND hwnd, ULONG flags )
+ {
+-    FIXME( "hwnd %p, flags %#lx stub!\n", hwnd, flags );
+-    return TRUE;
++    return NtUserModifyWindowTouchCapability( hwnd, flags, TRUE );
+ }
+ 
+ /*****************************************************************************
+@@ -684,8 +678,7 @@ BOOL WINAPI RegisterTouchWindow( HWND hwnd, ULONG flags )
+  */
+ BOOL WINAPI UnregisterTouchWindow( HWND hwnd )
+ {
+-    FIXME( "hwnd %p stub!\n", hwnd );
+-    return TRUE;
++    return NtUserModifyWindowTouchCapability( hwnd, 0, FALSE );
+ }
+ 
+ /*****************************************************************************
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index a88304f..99bfb46 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -2990,6 +2990,17 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+             break;
+         }
+ 
++    case WM_POINTERDOWN:
++    case WM_POINTERUPDATE:
++    case WM_POINTERUP:
++    case WM_POINTERLEAVE:
++        handle_pointer_message_for_touch( hwnd, msg, wparam, lparam );
++        break;
++
++    case WM_TOUCH:
++        close_touch_input_handle( (HTOUCHINPUT)lparam );
++        break;
++
+     case WM_IME_SETCONTEXT:
+     case WM_IME_COMPOSITION:
+     case WM_IME_STARTCOMPOSITION:
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index c24bbab..1628256 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -417,6 +417,17 @@ struct pointer
+     struct list entry;
+     POINTER_INPUT_TYPE type;
+     POINTER_INFO info;
++    BOOL touch_active;
++    HWND touch_hwnd;
++    POINT touch_pos;
++};
++
++struct touch_input_entry
++{
++    struct list entry;
++    HTOUCHINPUT handle;
++    UINT count;
++    TOUCHINPUT inputs[];
+ };
+ 
+ BOOL grab_pointer = TRUE;
+@@ -2958,6 +2969,7 @@ INT WINAPI NtUserScheduleDispatchNotification( HWND hwnd )
+ void destroy_thread_pointers(void)
+ {
+     struct user_thread_info *thread_info = get_user_thread_info();
++    struct touch_input_entry *touch, *touch_next;
+     struct pointer *pointer, *next;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( pointer, next, &thread_info->known_pointers, struct pointer, entry )
+@@ -2965,6 +2977,12 @@ void destroy_thread_pointers(void)
+         list_remove( &pointer->entry );
+         free( pointer );
+     }
++
++    LIST_FOR_EACH_ENTRY_SAFE( touch, touch_next, &thread_info->touch_inputs, struct touch_input_entry, entry )
++    {
++        list_remove( &touch->entry );
++        free( touch );
++    }
+ }
+ 
+ static struct pointer *pointer_create( UINT32 id, POINTER_INPUT_TYPE type )
+@@ -2998,7 +3016,7 @@ static struct pointer *find_pointer( UINT32 id )
+ 
+ static POINTER_INFO pointer_info_from_msg( const MSG *msg )
+ {
+-    POINT location = { LOWORD( msg->lParam ), HIWORD( msg->lParam ) };
++    POINT location = { (short)LOWORD( msg->lParam ), (short)HIWORD( msg->lParam ) };
+     LARGE_INTEGER counter;
+     POINTER_INFO info =
+     {
+@@ -3089,11 +3107,270 @@ static POINTER_INPUT_TYPE pointer_type_from_hw( const struct hw_msg_source *sour
+  */
+ BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data )
+ {
++    RECT rect;
++    POINT pt;
++
++    rect.left = rect.right = (short)LOWORD( msg->lParam );
++    rect.top = rect.bottom = (short)HIWORD( msg->lParam );
++    rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
++    pt.x = rect.left;
++    pt.y = rect.top;
++    pt = point_phys_to_win_dpi( msg->hwnd, pt );
++    msg->lParam = MAKELONG( pt.x, pt.y );
++
+     update_pointer_from_msg( pointer_type_from_hw( &msg_data->source ), msg );
+     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
+     return TRUE;
+ }
+ 
++static struct touch_input_entry *find_touch_input( HTOUCHINPUT handle )
++{
++    struct user_thread_info *thread_info = get_user_thread_info();
++    struct touch_input_entry *entry;
++
++    if (!handle) return NULL;
++    LIST_FOR_EACH_ENTRY( entry, &thread_info->touch_inputs, struct touch_input_entry, entry )
++        if (entry->handle == handle) return entry;
++
++    return NULL;
++}
++
++BOOL close_touch_input_handle( HTOUCHINPUT handle )
++{
++    struct touch_input_entry *entry;
++
++    TRACE( "handle %p\n", handle );
++
++    if (!(entry = find_touch_input( handle )))
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++
++    list_remove( &entry->entry );
++    free( entry );
++    return TRUE;
++}
++
++/**********************************************************************
++ *       NtUserGetTouchInputInfo    (win32u.@)
++ */
++BOOL WINAPI NtUserGetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *ptr, INT size )
++{
++    struct touch_input_entry *entry;
++
++    TRACE( "handle %p, count %u, ptr %p, size %d\n", handle, count, ptr, size );
++
++    if (!ptr || !count || size != sizeof(TOUCHINPUT))
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    if (!(entry = find_touch_input( handle )))
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++
++    if (count < entry->count)
++    {
++        RtlSetLastWin32Error( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++
++    memcpy( ptr, entry->inputs, entry->count * sizeof(TOUCHINPUT) );
++    return TRUE;
++}
++
++/**********************************************************************
++ *       NtUserIsTouchWindow    (win32u.@)
++ */
++BOOL WINAPI NtUserIsTouchWindow( HWND hwnd, ULONG *flags )
++{
++    BOOL ret = FALSE;
++    WND *win;
++
++    TRACE( "hwnd %p, flags %p\n", hwnd, flags );
++
++    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS)
++        return FALSE;
++
++    if (win->flags & WIN_TOUCH_WINDOW)
++    {
++        ret = TRUE;
++        if (flags) *flags = win->touch_flags;
++    }
++
++    release_win_ptr( win );
++    return ret;
++}
++
++/**********************************************************************
++ *       NtUserModifyWindowTouchCapability    (win32u.@)
++ */
++BOOL WINAPI NtUserModifyWindowTouchCapability( HWND hwnd, ULONG flags, BOOL enable )
++{
++    WND *win;
++
++    TRACE( "hwnd %p, flags %#x, enable %u\n", hwnd, (unsigned int)flags, enable );
++
++    if (enable && (flags & ~(TWF_FINETOUCH | TWF_WANTPALM)))
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    if (!is_window( hwnd ))
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
++        return FALSE;
++    }
++
++    if (!is_current_thread_window( hwnd ))
++    {
++        RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
++        return FALSE;
++    }
++
++    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS)
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
++        return FALSE;
++    }
++
++    if (enable)
++    {
++        win->flags |= WIN_TOUCH_WINDOW;
++        win->touch_flags = flags;
++    }
++    else
++    {
++        win->flags &= ~WIN_TOUCH_WINDOW;
++        win->touch_flags = 0;
++    }
++
++    release_win_ptr( win );
++    return TRUE;
++}
++
++void handle_pointer_message_for_touch( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    static LONG next_touch_handle = 0x1000;
++    struct user_thread_info *thread_info = get_user_thread_info();
++    struct touch_input_entry *touch_entry;
++    struct pointer *pointer, *p, *next;
++    UINT count = 0, idx = 0;
++    HTOUCHINPUT handle;
++    HWND touch_hwnd;
++    POINT pt;
++    ULONG id;
++
++    if (msg == WM_POINTERLEAVE)
++    {
++        unsigned int inactive = 0;
++
++        if ((pointer = find_pointer( GET_POINTERID_WPARAM( wparam ) )))
++        {
++            pointer->touch_active = FALSE;
++            pointer->touch_hwnd = NULL;
++        }
++        LIST_FOR_EACH_ENTRY_SAFE( p, next, &thread_info->known_pointers, struct pointer, entry )
++        {
++            if (p->type == PT_TOUCH && !p->touch_active && p != pointer)
++            {
++                if (++inactive > 16)
++                {
++                    list_remove( &p->entry );
++                    free( p );
++                }
++            }
++        }
++        return;
++    }
++
++    if (!(pointer = find_pointer( GET_POINTERID_WPARAM( wparam ) )) || pointer->type != PT_TOUCH)
++        return;
++
++    if (pointer->touch_active && pointer->touch_hwnd)
++        touch_hwnd = pointer->touch_hwnd;
++    else if (NtUserIsTouchWindow( hwnd, NULL ))
++        touch_hwnd = hwnd;
++    else
++        return;
++
++    pt.x = (short)LOWORD( lparam );
++    pt.y = (short)HIWORD( lparam );
++
++    if (msg == WM_POINTERUPDATE)
++    {
++        if (!pointer->touch_active) return;
++        if (pointer->touch_pos.x == pt.x && pointer->touch_pos.y == pt.y) return;
++    }
++
++    pointer->touch_hwnd = touch_hwnd;
++    pointer->touch_pos = pt;
++    pointer->touch_active = TRUE;
++
++    LIST_FOR_EACH_ENTRY( p, &thread_info->known_pointers, struct pointer, entry )
++        if (p->type == PT_TOUCH && p->touch_active && p->touch_hwnd == touch_hwnd) count++;
++
++    if (!count) return;
++
++    if (!(touch_entry = calloc( 1, offsetof(struct touch_input_entry, inputs[count]) )))
++    {
++        if (msg == WM_POINTERUP)
++        {
++            pointer->touch_active = FALSE;
++            pointer->touch_hwnd = NULL;
++        }
++        return;
++    }
++
++    id = (ULONG)InterlockedIncrement( &next_touch_handle );
++    if (!id) id = (ULONG)InterlockedIncrement( &next_touch_handle );
++    handle = UlongToHandle( id );
++    touch_entry->handle = handle;
++    touch_entry->count = count;
++
++    LIST_FOR_EACH_ENTRY( p, &thread_info->known_pointers, struct pointer, entry )
++    {
++        TOUCHINPUT *ti;
++
++        if (p->type != PT_TOUCH || !p->touch_active || p->touch_hwnd != touch_hwnd) continue;
++        ti = &touch_entry->inputs[idx++];
++        ti->x = p->touch_pos.x * 100;
++        ti->y = p->touch_pos.y * 100;
++        ti->hSource = (HANDLE)1;
++        ti->dwID = p->id;
++        ti->dwMask = TOUCHINPUTMASKF_TIMEFROMSYSTEM;
++        ti->dwTime = p->info.dwTime;
++        if (p == pointer)
++        {
++            if (msg == WM_POINTERDOWN) ti->dwFlags = TOUCHEVENTF_DOWN | TOUCHEVENTF_INRANGE;
++            else if (msg == WM_POINTERUP) ti->dwFlags = TOUCHEVENTF_UP;
++            else ti->dwFlags = TOUCHEVENTF_MOVE | TOUCHEVENTF_INRANGE;
++        }
++        else
++        {
++            ti->dwFlags = TOUCHEVENTF_MOVE | TOUCHEVENTF_INRANGE;
++        }
++        if (p->info.pointerFlags & POINTER_FLAG_PRIMARY)
++            ti->dwFlags |= TOUCHEVENTF_PRIMARY;
++    }
++
++    if (msg == WM_POINTERUP)
++    {
++        pointer->touch_active = FALSE;
++        pointer->touch_hwnd = NULL;
++    }
++
++    list_add_tail( &thread_info->touch_inputs, &touch_entry->entry );
++
++    TRACE( "sending WM_TOUCH hwnd=%p count=%u handle=%p\n", touch_hwnd, count, handle );
++    send_message( touch_hwnd, WM_TOUCH, count, (LPARAM)handle );
++}
++
+ /**********************************************************************
+  *       NtUserInitializeTouchInjection    (win32u.@)
+  */
+diff --git a/dlls/win32u/main.c b/dlls/win32u/main.c
+index 22e5368..47337c8 100644
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -1843,6 +1843,11 @@ BOOL SYSCALL_API NtUserGetTitleBarInfo( HWND hwnd, TITLEBARINFO *info )
+     SYSCALL_FUNC( NtUserGetTitleBarInfo );
+ }
+ 
++BOOL SYSCALL_API NtUserGetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *ptr, INT size )
++{
++    SYSCALL_FUNC( NtUserGetTouchInputInfo );
++}
++
+ BOOL SYSCALL_API NtUserGetUpdateRect( HWND hwnd, RECT *rect, BOOL erase )
+ {
+     SYSCALL_FUNC( NtUserGetUpdateRect );
+@@ -1940,6 +1945,11 @@ BOOL SYSCALL_API NtUserIsMouseInPointerEnabled(void)
+     SYSCALL_FUNC( NtUserIsMouseInPointerEnabled );
+ }
+ 
++BOOL SYSCALL_API NtUserIsTouchWindow( HWND hwnd, ULONG *flags )
++{
++    SYSCALL_FUNC( NtUserIsTouchWindow );
++}
++
+ BOOL SYSCALL_API NtUserKillSystemTimer( HWND hwnd, UINT_PTR id )
+ {
+     SYSCALL_FUNC( NtUserKillSystemTimer );
+@@ -1986,6 +1996,11 @@ BOOL SYSCALL_API NtUserModifyUserStartupInfoFlags( DWORD mask, DWORD flags )
+     SYSCALL_FUNC( NtUserModifyUserStartupInfoFlags );
+ }
+ 
++BOOL SYSCALL_API NtUserModifyWindowTouchCapability( HWND hwnd, ULONG flags, BOOL enable )
++{
++    SYSCALL_FUNC( NtUserModifyWindowTouchCapability );
++}
++
+ BOOL SYSCALL_API NtUserMoveWindow( HWND hwnd, INT x, INT y, INT cx, INT cy, BOOL repaint )
+ {
+     SYSCALL_FUNC( NtUserMoveWindow );
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index 26bab84..fcc994d 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -58,6 +58,7 @@ typedef struct tagWND
+     UINT               dwExStyle;     /* Extended style (from CreateWindowEx) */
+     UINT               helpContext;   /* Help context ID */
+     UINT               flags;         /* Misc. flags (see below) */
++    ULONG              touch_flags;   /* RegisterTouchWindow flags */
+     HMENU              hSysMenu;      /* window's copy of System Menu */
+     HICON              hIcon;         /* window's icon */
+     HICON              hIconSmall;    /* window's small icon */
+@@ -81,6 +82,7 @@ typedef struct tagWND
+ #define WIN_NEEDS_SHOW_OWNEDPOPUP 0x0020 /* WM_SHOWWINDOW:SC_SHOW must be sent in the next ShowOwnedPopup call */
+ #define WIN_CHILDREN_MOVED        0x0040 /* children may have moved, ignore stored positions */
+ #define WIN_HAS_IME_WIN           0x0080 /* the window has been registered with imm32 */
++#define WIN_TOUCH_WINDOW          0x0100 /* the window has been registered with RegisterTouchWindow */
+ 
+ #define WND_OTHER_PROCESS ((WND *)1)  /* returned by get_win_ptr on unknown window handles */
+ #define WND_DESKTOP       ((WND *)2)  /* returned by get_win_ptr on the desktop window */
+@@ -132,6 +134,7 @@ struct user_thread_info
+     struct mouse_tracking_info   *mouse_tracking_info;    /* NtUserTrackMouseEvent handling */
+     struct opengl_thread_data    *opengl_data;            /* OpenGL private thread data */
+     struct list                   known_pointers;         /* list of known pointers */
++    struct list                   touch_inputs;           /* list of active HTOUCHINPUT handles */
+ };
+ 
+ extern struct user_thread_info *get_user_thread_info(void);
+diff --git a/dlls/win32u/syscall.c b/dlls/win32u/syscall.c
+index ca1be72..51150bc 100644
+--- a/dlls/win32u/syscall.c
++++ b/dlls/win32u/syscall.c
+@@ -198,6 +198,7 @@ struct user_thread_info *get_user_thread_info(void)
+         info = calloc( 1, sizeof(*info) );
+         pthread_setspecific( user_thread_info_key, info );
+         list_init( &info->known_pointers );
++        list_init( &info->touch_inputs );
+ 
+         if (teb)
+         {
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 02f7c89..3d5e75b 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -7685,6 +7685,9 @@ ULONG_PTR WINAPI NtUserCallOneParam( ULONG_PTR arg, ULONG code )
+     case NtUserCallOneParam_GetAsyncKeyboardState:
+         return get_async_keyboard_state( (void *)arg );
+ 
++    case NtUserCallOneParam_CloseTouchInputHandle:
++        return close_touch_input_handle( UlongToHandle(arg) );
++
+     /* temporary exports */
+     case NtUserGetDeskPattern:
+         return get_entry( &entry_DESKPATTERN, 256, (WCHAR *)arg );
+diff --git a/dlls/win32u/win32syscalls.h b/dlls/win32u/win32syscalls.h
+index 132ac47..b9b262f 100644
+--- a/dlls/win32u/win32syscalls.h
++++ b/dlls/win32u/win32syscalls.h
+@@ -1106,7 +1106,7 @@
+     SYSCALL_ENTRY( 0x144e, NtUserGetThreadState, 4 ) \
+     SYSCALL_ENTRY( 0x144f, NtUserGetTitleBarInfo, 8 ) \
+     SYSCALL_ENTRY( 0x1450, NtUserGetTopLevelWindow, 0 ) \
+-    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 0 ) \
++    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 16 ) \
+     SYSCALL_ENTRY( 0x1452, NtUserGetTouchValidationStatus, 0 ) \
+     SYSCALL_ENTRY( 0x1453, NtUserGetUniformSpaceMapping, 0 ) \
+     SYSCALL_ENTRY( 0x1454, NtUserGetUnpredictedMessagePos, 0 ) \
+@@ -1175,7 +1175,7 @@
+     SYSCALL_ENTRY( 0x1493, NtUserIsQueueAttached, 0 ) \
+     SYSCALL_ENTRY( 0x1494, NtUserIsResizeLayoutSynchronizationEnabled, 0 ) \
+     SYSCALL_ENTRY( 0x1495, NtUserIsTopLevelWindow, 0 ) \
+-    SYSCALL_ENTRY( 0x1496, NtUserIsTouchWindow, 0 ) \
++    SYSCALL_ENTRY( 0x1496, NtUserIsTouchWindow, 8 ) \
+     SYSCALL_ENTRY( 0x1497, NtUserIsWindowBroadcastingDpiToChildren, 0 ) \
+     SYSCALL_ENTRY( 0x1498, NtUserIsWindowDisplayChangeSuppressed, 0 ) \
+     SYSCALL_ENTRY( 0x1499, NtUserIsWindowGDIScaledDpiMessageEnabled, 0 ) \
+@@ -1210,7 +1210,7 @@
+     SYSCALL_ENTRY( 0x14b6, NtUserMinInitialize, 0 ) \
+     SYSCALL_ENTRY( 0x14b7, NtUserMinMaximize, 0 ) \
+     SYSCALL_ENTRY( 0x14b8, NtUserModifyUserStartupInfoFlags, 8 ) \
+-    SYSCALL_ENTRY( 0x14b9, NtUserModifyWindowTouchCapability, 0 ) \
++    SYSCALL_ENTRY( 0x14b9, NtUserModifyWindowTouchCapability, 12 ) \
+     SYSCALL_ENTRY( 0x14ba, NtUserMoveWindow, 24 ) \
+     SYSCALL_ENTRY( 0x14bb, NtUserMsgWaitForMultipleObjectsEx, 20 ) \
+     SYSCALL_ENTRY( 0x14bc, NtUserNavigateFocus, 0 ) \
+@@ -2648,7 +2648,7 @@
+     SYSCALL_ENTRY( 0x144e, NtUserGetThreadState, 8 ) \
+     SYSCALL_ENTRY( 0x144f, NtUserGetTitleBarInfo, 16 ) \
+     SYSCALL_ENTRY( 0x1450, NtUserGetTopLevelWindow, 0 ) \
+-    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 0 ) \
++    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 32 ) \
+     SYSCALL_ENTRY( 0x1452, NtUserGetTouchValidationStatus, 0 ) \
+     SYSCALL_ENTRY( 0x1453, NtUserGetUniformSpaceMapping, 0 ) \
+     SYSCALL_ENTRY( 0x1454, NtUserGetUnpredictedMessagePos, 0 ) \
+@@ -2717,7 +2717,7 @@
+     SYSCALL_ENTRY( 0x1493, NtUserIsQueueAttached, 0 ) \
+     SYSCALL_ENTRY( 0x1494, NtUserIsResizeLayoutSynchronizationEnabled, 0 ) \
+     SYSCALL_ENTRY( 0x1495, NtUserIsTopLevelWindow, 0 ) \
+-    SYSCALL_ENTRY( 0x1496, NtUserIsTouchWindow, 0 ) \
++    SYSCALL_ENTRY( 0x1496, NtUserIsTouchWindow, 16 ) \
+     SYSCALL_ENTRY( 0x1497, NtUserIsWindowBroadcastingDpiToChildren, 0 ) \
+     SYSCALL_ENTRY( 0x1498, NtUserIsWindowDisplayChangeSuppressed, 0 ) \
+     SYSCALL_ENTRY( 0x1499, NtUserIsWindowGDIScaledDpiMessageEnabled, 0 ) \
+@@ -2752,7 +2752,7 @@
+     SYSCALL_ENTRY( 0x14b6, NtUserMinInitialize, 0 ) \
+     SYSCALL_ENTRY( 0x14b7, NtUserMinMaximize, 0 ) \
+     SYSCALL_ENTRY( 0x14b8, NtUserModifyUserStartupInfoFlags, 16 ) \
+-    SYSCALL_ENTRY( 0x14b9, NtUserModifyWindowTouchCapability, 0 ) \
++    SYSCALL_ENTRY( 0x14b9, NtUserModifyWindowTouchCapability, 24 ) \
+     SYSCALL_ENTRY( 0x14ba, NtUserMoveWindow, 48 ) \
+     SYSCALL_ENTRY( 0x14bb, NtUserMsgWaitForMultipleObjectsEx, 40 ) \
+     SYSCALL_ENTRY( 0x14bc, NtUserNavigateFocus, 0 ) \
+@@ -3849,7 +3849,6 @@
+     SYSCALL_STUB( NtUserGetSysMenuOffset ) \
+     SYSCALL_STUB( NtUserGetSystemContentRects ) \
+     SYSCALL_STUB( NtUserGetTopLevelWindow ) \
+-    SYSCALL_STUB( NtUserGetTouchInputInfo ) \
+     SYSCALL_STUB( NtUserGetTouchValidationStatus ) \
+     SYSCALL_STUB( NtUserGetUniformSpaceMapping ) \
+     SYSCALL_STUB( NtUserGetUnpredictedMessagePos ) \
+@@ -3899,7 +3898,6 @@
+     SYSCALL_STUB( NtUserIsQueueAttached ) \
+     SYSCALL_STUB( NtUserIsResizeLayoutSynchronizationEnabled ) \
+     SYSCALL_STUB( NtUserIsTopLevelWindow ) \
+-    SYSCALL_STUB( NtUserIsTouchWindow ) \
+     SYSCALL_STUB( NtUserIsWindowBroadcastingDpiToChildren ) \
+     SYSCALL_STUB( NtUserIsWindowDisplayChangeSuppressed ) \
+     SYSCALL_STUB( NtUserIsWindowGDIScaledDpiMessageEnabled ) \
+@@ -3925,7 +3923,6 @@
+     SYSCALL_STUB( NtUserMarkWindowForRawMouse ) \
+     SYSCALL_STUB( NtUserMinInitialize ) \
+     SYSCALL_STUB( NtUserMinMaximize ) \
+-    SYSCALL_STUB( NtUserModifyWindowTouchCapability ) \
+     SYSCALL_STUB( NtUserNavigateFocus ) \
+     SYSCALL_STUB( NtUserNlsKbdSendIMENotification ) \
+     SYSCALL_STUB( NtUserNotifyOverlayWindow ) \
+diff --git a/dlls/win32u/win32u.spec b/dlls/win32u/win32u.spec
+index 2c40901..d0ae221 100644
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -1104,7 +1104,7 @@
+ @ stdcall -syscall NtUserGetThreadState(long)
+ @ stdcall -syscall NtUserGetTitleBarInfo(long ptr)
+ @ stub -syscall NtUserGetTopLevelWindow
+-@ stub -syscall NtUserGetTouchInputInfo
++@ stdcall -syscall NtUserGetTouchInputInfo(ptr long ptr long)
+ @ stub -syscall NtUserGetTouchValidationStatus
+ @ stub -syscall NtUserGetUniformSpaceMapping
+ @ stub -syscall NtUserGetUnpredictedMessagePos
+@@ -1173,7 +1173,7 @@
+ @ stub -syscall NtUserIsQueueAttached
+ @ stub -syscall NtUserIsResizeLayoutSynchronizationEnabled
+ @ stub -syscall NtUserIsTopLevelWindow
+-@ stub -syscall NtUserIsTouchWindow
++@ stdcall -syscall NtUserIsTouchWindow(ptr ptr)
+ @ stub -syscall NtUserIsWindowBroadcastingDpiToChildren
+ @ stub -syscall NtUserIsWindowDisplayChangeSuppressed
+ @ stub -syscall NtUserIsWindowGDIScaledDpiMessageEnabled
+@@ -1208,7 +1208,7 @@
+ @ stub -syscall NtUserMinInitialize
+ @ stub -syscall NtUserMinMaximize
+ @ stdcall -syscall NtUserModifyUserStartupInfoFlags(long long)
+-@ stub -syscall NtUserModifyWindowTouchCapability
++@ stdcall -syscall NtUserModifyWindowTouchCapability(ptr long long)
+ @ stdcall -syscall NtUserMoveWindow(long long long long long long)
+ @ stdcall -syscall NtUserMsgWaitForMultipleObjectsEx(long ptr long long long)
+ @ stub -syscall NtUserNavigateFocus
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 2c92515..be5d336 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -112,6 +112,8 @@ extern BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset );
+ extern BOOL clip_fullscreen_window( HWND hwnd, BOOL reset );
+ extern USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout, UINT *mapped );
+ extern void destroy_thread_pointers(void);
++extern BOOL close_touch_input_handle( HTOUCHINPUT handle );
++extern void handle_pointer_message_for_touch( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam );
+ extern BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data );
+ extern void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg );
+ extern NTSTATUS send_hardware_input( HWND hwnd, UINT flags, const INPUT *input, LPARAM lparam );
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+index cb79ed5..e50b4bb 100644
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -1810,18 +1810,22 @@ static BOOL X11DRV_TouchEvent( HWND hwnd, XGenericEventCookie *xev )
+     INPUT input = {.type = INPUT_HARDWARE};
+     XIDeviceEvent *event = xev->data;
+     POINT pt = { event->event_x, event->event_y }, root = { event->root_x, event->root_y };
+-    int flags = 0;
++    LONG width = virtual.right - virtual.left, height = virtual.bottom - virtual.top;
++    int flags = POINTER_MESSAGE_FLAG_CONFIDENCE;
+     POINT pos;
+ 
+     pt = map_event_coords( hwnd, event->event, event->root, root, pt );
+-    pos.x = pt.x * 65535 / (virtual.right - virtual.left);
+-    pos.y = pt.y * 65535 / (virtual.bottom - virtual.top);
++    pos.x = width > 0 ? (LONG)(((INT64)(pt.x - virtual.left) * 65535 + width / 2) / width) : 0;
++    pos.y = height > 0 ? (LONG)(((INT64)(pt.y - virtual.top) * 65535 + height / 2) / height) : 0;
++    if (pos.x < 0) pos.x = 0; else if (pos.x > 65535) pos.x = 65535;
++    if (pos.y < 0) pos.y = 0; else if (pos.y > 65535) pos.y = 65535;
+ 
+     switch (event->evtype)
+     {
+     case XI_TouchBegin:
+         input.hi.uMsg = WM_POINTERDOWN;
+-        flags |= POINTER_MESSAGE_FLAG_NEW;
++        flags |= POINTER_MESSAGE_FLAG_NEW | POINTER_MESSAGE_FLAG_INRANGE |
++                 POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON;
+         TRACE("XI_TouchBegin detail %u pos %dx%d, flags %#x\n", event->detail, pos.x, pos.y, flags);
+         break;
+     case XI_TouchEnd:
+@@ -1830,12 +1834,14 @@ static BOOL X11DRV_TouchEvent( HWND hwnd, XGenericEventCookie *xev )
+         break;
+     case XI_TouchUpdate:
+         input.hi.uMsg = WM_POINTERUPDATE;
++        flags |= POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT |
++                 POINTER_MESSAGE_FLAG_FIRSTBUTTON;
+         TRACE("XI_TouchUpdate detail %u pos %dx%d, flags %#x\n", event->detail, pos.x, pos.y, flags);
+         break;
+     }
+ 
+     input.hi.wParamL = event->detail;
+-    input.hi.wParamH = POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT | flags;
++    input.hi.wParamH = flags;
+     NtUserSendHardwareInput( hwnd, 0, &input, MAKELPARAM( pos.x, pos.y ) );
+ 
+     return TRUE;
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index 92c1877..b4f819f 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -3322,6 +3322,56 @@ NTSTATUS WINAPI wow64_NtUserGetTitleBarInfo( UINT *args )
+     return NtUserGetTitleBarInfo( hwnd, info );
+ }
+ 
++typedef struct
++{
++    LONG  x;
++    LONG  y;
++    ULONG hSource;
++    DWORD dwID;
++    DWORD dwFlags;
++    DWORD dwMask;
++    DWORD dwTime;
++    ULONG dwExtraInfo;
++    DWORD cxContact;
++    DWORD cyContact;
++} TOUCHINPUT32;
++
++NTSTATUS WINAPI wow64_NtUserGetTouchInputInfo( UINT *args )
++{
++    HTOUCHINPUT handle = get_handle( &args );
++    UINT count = get_ulong( &args );
++    TOUCHINPUT32 *ptr32 = get_ptr( &args );
++    INT size = get_ulong( &args );
++    TOUCHINPUT *ptr;
++    UINT i;
++    BOOL ret;
++
++    if (!ptr32 || !count || count > 0x10000 || size != sizeof(TOUCHINPUT32))
++    {
++        set_last_error32( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    if (!(ptr = Wow64AllocateTemp( count * sizeof(*ptr) ))) return FALSE;
++    if ((ret = NtUserGetTouchInputInfo( handle, count, ptr, sizeof(*ptr) )))
++    {
++        for (i = 0; i < count; i++)
++        {
++            ptr32[i].x = ptr[i].x;
++            ptr32[i].y = ptr[i].y;
++            ptr32[i].hSource = HandleToUlong( ptr[i].hSource );
++            ptr32[i].dwID = ptr[i].dwID;
++            ptr32[i].dwFlags = ptr[i].dwFlags;
++            ptr32[i].dwMask = ptr[i].dwMask;
++            ptr32[i].dwTime = ptr[i].dwTime;
++            ptr32[i].dwExtraInfo = (ULONG)ptr[i].dwExtraInfo;
++            ptr32[i].cxContact = ptr[i].cxContact;
++            ptr32[i].cyContact = ptr[i].cyContact;
++        }
++    }
++    return ret;
++}
++
+ NTSTATUS WINAPI wow64_NtUserGetUpdateRect( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+@@ -3469,6 +3519,14 @@ NTSTATUS WINAPI wow64_NtUserIsMouseInPointerEnabled( UINT *args )
+     return NtUserIsMouseInPointerEnabled();
+ }
+ 
++NTSTATUS WINAPI wow64_NtUserIsTouchWindow( UINT *args )
++{
++    HWND hwnd = get_handle( &args );
++    ULONG *flags = get_ptr( &args );
++
++    return NtUserIsTouchWindow( hwnd, flags );
++}
++
+ NTSTATUS WINAPI wow64_NtUserKillSystemTimer( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+@@ -3959,6 +4017,15 @@ NTSTATUS WINAPI wow64_NtUserModifyUserStartupInfoFlags( UINT *args )
+     return NtUserModifyUserStartupInfoFlags( mask, flags );
+ }
+ 
++NTSTATUS WINAPI wow64_NtUserModifyWindowTouchCapability( UINT *args )
++{
++    HWND hwnd = get_handle( &args );
++    ULONG flags = get_ulong( &args );
++    BOOL enable = get_ulong( &args );
++
++    return NtUserModifyWindowTouchCapability( hwnd, flags, enable );
++}
++
+ NTSTATUS WINAPI wow64_NtUserMoveWindow( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+diff --git a/include/ntuser.h b/include/ntuser.h
+index be41b33..f6b8327 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -900,6 +900,7 @@ W32KAPI HMENU   WINAPI NtUserGetSystemMenu( HWND hwnd, BOOL revert );
+ W32KAPI HDESK   WINAPI NtUserGetThreadDesktop( DWORD thread );
+ W32KAPI ULONG_PTR WINAPI NtUserGetThreadState( USERTHREADSTATECLASS cls );
+ W32KAPI BOOL    WINAPI NtUserGetTitleBarInfo( HWND hwnd, TITLEBARINFO *info );
++W32KAPI BOOL    WINAPI NtUserGetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *ptr, INT size );
+ W32KAPI INT     WINAPI NtUserGetUpdateRgn( HWND hwnd, HRGN hrgn, BOOL erase );
+ W32KAPI BOOL    WINAPI NtUserGetUpdatedClipboardFormats( UINT *formats, UINT size, UINT *out_size );
+ W32KAPI BOOL    WINAPI NtUserGetUpdateRect( HWND hwnd, RECT *rect, BOOL erase );
+@@ -919,6 +920,7 @@ W32KAPI INT     WINAPI NtUserInternalGetWindowText( HWND hwnd, WCHAR *text, INT
+ W32KAPI BOOL    WINAPI NtUserIsChildWindowDpiMessageEnabled( HWND hwnd );
+ W32KAPI BOOL    WINAPI NtUserIsClipboardFormatAvailable( UINT format );
+ W32KAPI BOOL    WINAPI NtUserIsMouseInPointerEnabled(void);
++W32KAPI BOOL    WINAPI NtUserIsTouchWindow( HWND hwnd, ULONG *flags );
+ W32KAPI BOOL    WINAPI NtUserInvalidateRect( HWND hwnd, const RECT *rect, BOOL erase );
+ W32KAPI BOOL    WINAPI NtUserInvalidateRgn( HWND hwnd, HRGN hrgn, BOOL erase );
+ W32KAPI BOOL    WINAPI NtUserKillSystemTimer( HWND hwnd, UINT_PTR id );
+@@ -931,6 +933,7 @@ W32KAPI BOOL    WINAPI NtUserMessageBeep( UINT type );
+ W32KAPI LRESULT WINAPI NtUserMessageCall( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                                           void *result_info, DWORD type, BOOL ansi );
+ W32KAPI BOOL    WINAPI NtUserModifyUserStartupInfoFlags( DWORD mask, DWORD flags );
++W32KAPI BOOL    WINAPI NtUserModifyWindowTouchCapability( HWND hwnd, ULONG flags, BOOL enable );
+ W32KAPI BOOL    WINAPI NtUserMoveWindow( HWND hwnd, INT x, INT y, INT cx, INT cy, BOOL repaint );
+ W32KAPI DWORD   WINAPI NtUserMsgWaitForMultipleObjectsEx( DWORD count, const HANDLE *handles,
+                                                           DWORD timeout, DWORD mask, DWORD flags );
+@@ -1123,6 +1126,7 @@ enum
+     NtUserCallOneParam_SetThreadDpiAwarenessContext,
+     NtUserCallOneParam_D3DKMTOpenAdapterFromGdiDisplayName,
+     NtUserCallOneParam_GetAsyncKeyboardState,
++    NtUserCallOneParam_CloseTouchInputHandle,
+     /* temporary exports */
+     NtUserGetDeskPattern,
+ };
+@@ -1203,6 +1207,11 @@ static inline BOOL NtUserGetAsyncKeyboardState( BYTE state[256] )
+     return NtUserCallOneParam( (UINT_PTR)state, NtUserCallOneParam_GetAsyncKeyboardState );
+ }
+ 
++static inline BOOL NtUserCloseTouchInputHandle( HTOUCHINPUT handle )
++{
++    return NtUserCallOneParam( HandleToUlong(handle), NtUserCallOneParam_CloseTouchInputHandle );
++}
++
+ /* NtUserCallTwoParam codes, not compatible with Windows */
+ enum
+ {
+diff --git a/server/queue.c b/server/queue.c
+index 2449f0c..5303896 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -2520,8 +2520,8 @@ static void queue_pointer_message( struct pointer *pointer, int repeated )
+     int x, y;
+ 
+     get_virtual_screen_rect( desktop, &top_rect, 0 );
+-    x = LOWORD(input->hw.lparam) * (top_rect.right - top_rect.left) / 65535;
+-    y = HIWORD(input->hw.lparam) * (top_rect.bottom - top_rect.top) / 65535;
++    x = top_rect.left + (LOWORD(input->hw.lparam) * (top_rect.right - top_rect.left) + 32767) / 65535;
++    y = top_rect.top + (HIWORD(input->hw.lparam) * (top_rect.bottom - top_rect.top) + 32767) / 65535;
+ 
+     if (pointer->primary) wparam |= POINTER_MESSAGE_FLAG_PRIMARY << 16;
+ 
+@@ -2539,7 +2539,7 @@ static void queue_pointer_message( struct pointer *pointer, int repeated )
+         queue_hardware_message( desktop, msg, 1 );
+     }
+ 
+-    if (!repeated && pointer->primary && (msg = alloc_hardware_message( 0xff515700, source, time, 0 )))
++    if (!repeated && pointer->primary && (msg = alloc_hardware_message( 0xff515780, source, time, 0 )))
+     {
+         unsigned int message = WM_MOUSEMOVE;
+         if (input->hw.msg == WM_POINTERDOWN) message = WM_LBUTTONDOWN;

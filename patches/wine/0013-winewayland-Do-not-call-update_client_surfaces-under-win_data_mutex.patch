@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Wed, 9 Dec 2026 16:00:00 +0200
+Subject: [PATCH] winewayland: Do not call update_client_surfaces under win_data_mutex.
+
+win32u's client surface updates acquire client_surfaces_mutex and then call
+into winewayland.drv (which acquires win_data_mutex). Calling
+update_client_surfaces() while holding win_data_mutex in
+WAYLAND_WindowPosChanged() and wp_fractional_scale_handle_scale() inverts
+that lock order and deadlocks against Vulkan/DXVK submit threads when a
+window surface is recreated (such as opening a new dialog window).
+
+Release win_data_mutex before calling update_client_surfaces() and
+destroying the detached old surface, and also avoid acquiring
+win_data_mutex while holding text_input.mutex in
+WAYLAND_SetIMECompositionRect().
+---
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index e0e7b89..7af0094 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -246,9 +246,6 @@ void wp_fractional_scale_handle_scale(void* user_data,
+ 
+     surface->window.scale = scale;
+ 
+-    /* reattach client surfaces as their rects have changed */
+-    update_client_surfaces(hwnd);
+-
+     /* the subsurface rect has changed */
+     if (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE)
+     {
+@@ -258,6 +255,8 @@ void wp_fractional_scale_handle_scale(void* user_data,
+ 
+     wayland_win_data_release(data);
+ 
++    /* reattach client surfaces as their rects have changed */
++    update_client_surfaces(hwnd);
+     NtUserExposeWindowSurface(hwnd, 0, NULL);
+ }
+ 
+diff --git a/dlls/winewayland.drv/wayland_text_input.c b/dlls/winewayland.drv/wayland_text_input.c
+index 8d6b0d5..060c5d4 100644
+--- a/dlls/winewayland.drv/wayland_text_input.c
++++ b/dlls/winewayland.drv/wayland_text_input.c
+@@ -279,13 +279,11 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
+ 
+     TRACE("hwnd %p, rect %s.\n", hwnd, wine_dbgstr_rect(&rect));
+ 
+-    pthread_mutex_lock(&text_input->mutex);
+-
+-    if (!text_input->zwp_text_input_v3 || hwnd != text_input->focused_hwnd)
+-        goto err;
+-
+     if (IsRectEmpty(&rect))
+     {
++        pthread_mutex_lock(&text_input->mutex);
++        if (!text_input->zwp_text_input_v3 || hwnd != text_input->focused_hwnd)
++            goto err;
+         if (text_input->enabled)
+         {
+             zwp_text_input_v3_disable(text_input->zwp_text_input_v3);
+@@ -298,18 +296,23 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
+     }
+ 
+     if (!(data = wayland_win_data_get(hwnd)))
+-        goto err;
++        return FALSE;
+ 
+     if (!(surface = data->wayland_surface))
+     {
+         wayland_win_data_release(data);
+-        goto err;
++        return FALSE;
+     }
+ 
+     OffsetRect(&rect, -surface->window.rect.left, -surface->window.rect.top);
+     surface_rect = map_rect_to_surface(surface, rect);
+     wayland_win_data_release(data);
+ 
++    pthread_mutex_lock(&text_input->mutex);
++
++    if (!text_input->zwp_text_input_v3 || hwnd != text_input->focused_hwnd)
++        goto err;
++
+     if (!text_input->enabled)
+     {
+         zwp_text_input_v3_enable(text_input->zwp_text_input_v3);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index ff7ca58..5f162ed 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -190,17 +190,6 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+     else if (owner_surface) role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
+     else role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
+ 
+-    /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
+-    if ((surface = data->wayland_surface) && role && surface->role && surface->role != role)
+-    {
+-        /* Make sure any attached client surface is detached before we destroy the surface.
+-         * They will be reattached when win32u updates them again after WindowPosChanged.
+-         */
+-        data->wayland_surface = NULL;
+-        update_client_surfaces(data->hwnd);
+-        wayland_surface_destroy(surface);
+-    }
+-
+     if (!(surface = data->wayland_surface) && !(surface = wayland_surface_create(data->hwnd))) return FALSE;
+ 
+     /* Pass through mouse events for layered, transparent windows, to match
+@@ -487,7 +476,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+                               const struct window_rects *new_rects, struct window_surface *surface)
+ {
+     HWND owner = NtUserGetAncestor(hwnd, GA_ROOT);
+-    struct wayland_surface *owner_surface;
++    struct wayland_surface *owner_surface, *old_surface = NULL;
+     struct wayland_win_data *data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+     uint32_t button_serial = 0;
+@@ -565,17 +554,54 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     {
+         if (data->wayland_surface)
+         {
+-            wayland_surface_destroy(data->wayland_surface);
++            old_surface = data->wayland_surface;
+             data->wayland_surface = NULL;
+         }
+     }
+-    else if (wayland_win_data_create_wayland_surface(data, owner_surface))
++    else
+     {
+-        wayland_win_data_update_wayland_state(data);
++        DWORD exstyle = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
++        BOOL visible = ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE) == WS_VISIBLE) &&
++                       (!(exstyle & WS_EX_LAYERED) || data->layered_attribs_set);
++        enum wayland_surface_role role;
++
++        if (!visible) role = WAYLAND_SURFACE_ROLE_NONE;
++        else if (owner_surface) role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
++        else role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
++
++        /* We cannot reassign a surface's role once set. Detach and destroy it
++         * outside win_data_mutex so update_client_surfaces cannot deadlock
++         * against client_surfaces_mutex -> win_data_mutex on another thread. */
++        if (data->wayland_surface && role && data->wayland_surface->role &&
++            data->wayland_surface->role != role)
++        {
++            old_surface = data->wayland_surface;
++            data->wayland_surface = NULL;
++
++            if (owner_data) wayland_win_data_release(owner_data);
++            wayland_win_data_release(data);
++
++            update_client_surfaces(hwnd);
++            wayland_surface_destroy(old_surface);
++            old_surface = NULL;
++
++            if (!(data = wayland_win_data_get(hwnd))) return;
++            owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
++            owner_surface = owner_data ? owner_data->wayland_surface : NULL;
++        }
++
++        if (wayland_win_data_create_wayland_surface(data, owner_surface))
++            wayland_win_data_update_wayland_state(data);
+     }
+ 
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
++
++    if (old_surface)
++    {
++        update_client_surfaces(hwnd);
++        wayland_surface_destroy(old_surface);
++    }
+ }
+ 
+ static void wayland_window_update_output(HWND hwnd);

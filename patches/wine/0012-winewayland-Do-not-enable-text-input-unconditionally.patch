@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Wed, 9 Dec 2026 15:25:00 +0200
+Subject: [PATCH] winewayland: Enable zwp_text_input_v3 on demand instead of unconditionally on focus.
+
+Enabling zwp_text_input_v3 in text_input_enter tells Wayland compositors
+(such as KWin/Maliit) that the entire Wine window is an active text field,
+causing the system virtual keyboard to pop up on every touch even when no
+text input is focused.
+
+Only enable zwp_text_input_v3 when WAYLAND_SetIMECompositionRect is called
+with a non-empty rectangle or when WM_WAYLAND_SET_TEXT_INPUT is received
+(used by our TabTip.exe touch-keyboard bridge), and disable it on leave,
+empty rect, or WM_WAYLAND_SET_TEXT_INPUT(0).
+---
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+index 5154e03..1b037b0 100644
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -639,7 +639,7 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
+     keyboard_hkl = hkl;
+ 
+     pthread_mutex_lock(&text_input->mutex);
+-    ime = text_input->focused_hwnd == keyboard->focused_hwnd;
++    ime = text_input->enabled && text_input->focused_hwnd == keyboard->focused_hwnd;
+     pthread_mutex_unlock(&text_input->mutex);
+ 
+     activate_keyboard_hkl(keyboard->focused_hwnd, ime);
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 0417f42..e0e7b89 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -415,7 +415,10 @@ void wayland_surface_destroy(struct wayland_surface *surface)
+ 
+     pthread_mutex_lock(&process_wayland.text_input.mutex);
+     if (process_wayland.text_input.focused_hwnd == surface->hwnd)
++    {
+         process_wayland.text_input.focused_hwnd = NULL;
++        process_wayland.text_input.enabled = FALSE;
++    }
+     pthread_mutex_unlock(&process_wayland.text_input.mutex);
+ 
+     pthread_mutex_lock(&process_wayland.touch.mutex);
+diff --git a/dlls/winewayland.drv/wayland_text_input.c b/dlls/winewayland.drv/wayland_text_input.c
+index e8fcc89..8d6b0d5 100644
+--- a/dlls/winewayland.drv/wayland_text_input.c
++++ b/dlls/winewayland.drv/wayland_text_input.c
+@@ -93,15 +93,8 @@ static void text_input_enter(void *data, struct zwp_text_input_v3 *zwp_text_inpu
+ 
+     pthread_mutex_lock(&text_input->mutex);
+     text_input->focused_hwnd = hwnd;
+-    zwp_text_input_v3_enable(text_input->zwp_text_input_v3);
+-    zwp_text_input_v3_set_content_type(text_input->zwp_text_input_v3,
+-            ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+-            ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+-    zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3, 0, 0, 0, 0);
+-    zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++    text_input->enabled = FALSE;
+     pthread_mutex_unlock(&text_input->mutex);
+-
+-    activate_keyboard_hkl(hwnd, TRUE);
+ }
+ 
+ static void text_input_leave(void *data, struct zwp_text_input_v3 *zwp_text_input_v3,
+@@ -111,8 +104,12 @@ static void text_input_leave(void *data, struct zwp_text_input_v3 *zwp_text_inpu
+     TRACE("data %p, text_input %p.\n", data, zwp_text_input_v3);
+ 
+     pthread_mutex_lock(&text_input->mutex);
+-    zwp_text_input_v3_disable(text_input->zwp_text_input_v3);
+-    zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++    if (text_input->enabled)
++    {
++        zwp_text_input_v3_disable(text_input->zwp_text_input_v3);
++        zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++        text_input->enabled = FALSE;
++    }
+     if (text_input->focused_hwnd)
+     {
+         post_ime_update(text_input->focused_hwnd, 0, NULL, NULL);
+@@ -219,10 +216,56 @@ void wayland_text_input_deinit(void)
+     zwp_text_input_v3_destroy(text_input->zwp_text_input_v3);
+     text_input->zwp_text_input_v3 = NULL;
+     text_input->focused_hwnd = NULL;
++    text_input->enabled = FALSE;
+     wayland_text_input_reset_all_state(text_input);
+     pthread_mutex_unlock(&text_input->mutex);
+ };
+ 
++void wayland_text_input_set_enabled(BOOL enable)
++{
++    struct wayland_text_input *text_input = &process_wayland.text_input;
++    HWND focused_hwnd = NULL;
++    BOOL changed = FALSE;
++
++    TRACE("enable %d.\n", enable);
++
++    pthread_mutex_lock(&text_input->mutex);
++    if (!text_input->zwp_text_input_v3 || !text_input->focused_hwnd)
++    {
++        pthread_mutex_unlock(&text_input->mutex);
++        return;
++    }
++
++    focused_hwnd = text_input->focused_hwnd;
++    if (enable)
++    {
++        if (text_input->enabled)
++        {
++            zwp_text_input_v3_disable(text_input->zwp_text_input_v3);
++            zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++        }
++        zwp_text_input_v3_enable(text_input->zwp_text_input_v3);
++        zwp_text_input_v3_set_content_type(text_input->zwp_text_input_v3,
++                ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
++                ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
++        zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++        wl_display_flush(process_wayland.wl_display);
++        changed = !text_input->enabled;
++        text_input->enabled = TRUE;
++    }
++    else if (text_input->enabled)
++    {
++        zwp_text_input_v3_disable(text_input->zwp_text_input_v3);
++        zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++        wl_display_flush(process_wayland.wl_display);
++        text_input->enabled = FALSE;
++        changed = TRUE;
++    }
++    pthread_mutex_unlock(&text_input->mutex);
++
++    if (changed) activate_keyboard_hkl(focused_hwnd, enable);
++}
++
+ /***********************************************************************
+  *      SetIMECompositionRect (WAYLANDDRV.@)
+  */
+@@ -231,6 +274,7 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
+     struct wayland_text_input *text_input = &process_wayland.text_input;
+     struct wayland_win_data *data;
+     struct wayland_surface *surface;
++    BOOL newly_enabled = FALSE;
+     RECT surface_rect;
+ 
+     TRACE("hwnd %p, rect %s.\n", hwnd, wine_dbgstr_rect(&rect));
+@@ -240,6 +284,19 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
+     if (!text_input->zwp_text_input_v3 || hwnd != text_input->focused_hwnd)
+         goto err;
+ 
++    if (IsRectEmpty(&rect))
++    {
++        if (text_input->enabled)
++        {
++            zwp_text_input_v3_disable(text_input->zwp_text_input_v3);
++            zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++            wl_display_flush(process_wayland.wl_display);
++            text_input->enabled = FALSE;
++        }
++        pthread_mutex_unlock(&text_input->mutex);
++        return TRUE;
++    }
++
+     if (!(data = wayland_win_data_get(hwnd)))
+         goto err;
+ 
+@@ -249,17 +306,28 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
+         goto err;
+     }
+ 
+-
+     OffsetRect(&rect, -surface->window.rect.left, -surface->window.rect.top);
+     surface_rect = map_rect_to_surface(surface, rect);
+     wayland_win_data_release(data);
+ 
++    if (!text_input->enabled)
++    {
++        zwp_text_input_v3_enable(text_input->zwp_text_input_v3);
++        zwp_text_input_v3_set_content_type(text_input->zwp_text_input_v3,
++                ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
++                ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
++        text_input->enabled = TRUE;
++        newly_enabled = TRUE;
++    }
++
+     zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3,
+             surface_rect.left, surface_rect.top, surface_rect.right - surface_rect.left,
+             surface_rect.bottom - surface_rect.top);
+     zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
++    wl_display_flush(process_wayland.wl_display);
+ 
+     pthread_mutex_unlock(&text_input->mutex);
++    if (newly_enabled) activate_keyboard_hkl(hwnd, TRUE);
+     return TRUE;
+ 
+ err:
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 8837696..f73e4ed 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -72,6 +72,7 @@ enum wayland_window_message
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_SET_FOREGROUND,
+     WM_WAYLAND_OUTPUT_CHANGED,
++    WM_WAYLAND_SET_TEXT_INPUT,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -145,6 +146,7 @@ struct wayland_text_input
+     } preedit, current_preedit;
+     WCHAR *commit_string;
+     HWND focused_hwnd;
++    BOOL enabled;
+     pthread_mutex_t mutex;
+ };
+ 
+@@ -453,6 +455,7 @@ void wayland_touch_deinit(void);
+ 
+ void wayland_text_input_init(void);
+ void wayland_text_input_deinit(void);
++void wayland_text_input_set_enabled(BOOL enable);
+ 
+ /**********************************************************************
+  *          Wayland data device
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index a75e4b7..ff7ca58 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -897,6 +897,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_OUTPUT_CHANGED:
+         wayland_window_update_output(hwnd);
+         return 0;
++    case WM_WAYLAND_SET_TEXT_INPUT:
++        wayland_text_input_set_enabled(wp != 0);
++        return 0;
+     default:
+         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
+         return 0;

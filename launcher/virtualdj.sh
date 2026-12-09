@@ -19,7 +19,7 @@ set -euo pipefail
 
 DATA=/app/share/virtualdj-flatpak
 # Bump when wine-fixes.reg or the bundled DLLs change, so existing prefixes get updated
-FIXES_VERSION=6
+FIXES_VERSION=8
 VDJ_DL_URL=https://virtualdj.com/download/pc
 
 export WINEPREFIX="${WINEPREFIX:-$XDG_DATA_HOME/wine}"
@@ -57,6 +57,9 @@ setup_prefix() {
         # Builtins added after the prefix was created need their stub in system32
         cp -f /app/lib/wine/x86_64-windows/wineasio64.dll "$WINEPREFIX/drive_c/windows/system32/"
         wine regsvr32 /s wineasio64.dll || echo "virtualdj: WineASIO registration failed" >&2
+        # Headless TabTip.exe bridges Windows touch-keyboard show/hide calls to Wayland text-input
+        mkdir -p "$WINEPREFIX/drive_c/Program Files/Common Files/Microsoft Shared/ink"
+        cp -f "$DATA/TabTip.exe" "$WINEPREFIX/drive_c/Program Files/Common Files/Microsoft Shared/ink/TabTip.exe"
         wineserver -w
         echo "$FIXES_VERSION" > "$WINEPREFIX/.flatpak-fixes"
     fi

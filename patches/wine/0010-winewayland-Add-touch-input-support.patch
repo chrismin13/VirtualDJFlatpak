@@ -1,0 +1,595 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Wed, 9 Dec 2026 12:45:00 +0200
+Subject: [PATCH] winewayland: Add touch input support.
+
+Bind wl_touch when the seat advertises WL_SEAT_CAPABILITY_TOUCH and forward
+touch down/motion/up/cancel events to wineserver as WM_POINTER* hardware
+inputs, mapping surface-local coordinates through the surface's fractional
+scale and window rect into virtual screen coordinates.
+
+Also fall back to the active touch down serial when initiating interactive
+xdg_toplevel move/resize drags, and handle wl_touch shape/orientation events
+advertised by wl_seat v6+.
+---
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index 411d045..8fa8bd8 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -27,6 +27,7 @@ SOURCES = \
+ 	wayland_pointer.c \
+ 	wayland_surface.c \
+ 	wayland_text_input.c \
++	wayland_touch.c \
+ 	waylanddrv_main.c \
+ 	window.c \
+ 	window_surface.c \
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 118ee2d..bc76af8 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -37,6 +37,8 @@ struct wayland process_wayland =
+     .seat.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .keyboard.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .pointer.mutex = PTHREAD_MUTEX_INITIALIZER,
++    .touch.points = {&process_wayland.touch.points, &process_wayland.touch.points},
++    .touch.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .text_input.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .data_device.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .output_list = {&process_wayland.output_list, &process_wayland.output_list},
+@@ -74,6 +76,11 @@ static void wl_seat_handle_capabilities(void *data, struct wl_seat *seat,
+         wayland_keyboard_init(wl_seat_get_keyboard(seat));
+     else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && process_wayland.keyboard.wl_keyboard)
+         wayland_keyboard_deinit();
++
++    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !process_wayland.touch.wl_touch)
++        wayland_touch_init(wl_seat_get_touch(seat));
++    else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && process_wayland.touch.wl_touch)
++        wayland_touch_deinit();
+ }
+ 
+ static void wl_seat_handle_name(void *data, struct wl_seat *seat, const char *name)
+@@ -263,6 +270,7 @@ static void registry_handle_global_remove(void *data, struct wl_registry *regist
+     {
+         TRACE("removing seat\n");
+         if (process_wayland.pointer.wl_pointer) wayland_pointer_deinit();
++        if (process_wayland.touch.wl_touch) wayland_touch_deinit();
+         if (process_wayland.text_input.zwp_text_input_v3) wayland_text_input_deinit();
+         pthread_mutex_lock(&seat->mutex);
+         wl_seat_release(seat->wl_seat);
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 913fee9..0417f42 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -418,6 +418,14 @@ void wayland_surface_destroy(struct wayland_surface *surface)
+         process_wayland.text_input.focused_hwnd = NULL;
+     pthread_mutex_unlock(&process_wayland.text_input.mutex);
+ 
++    pthread_mutex_lock(&process_wayland.touch.mutex);
++    if (process_wayland.touch.focused_hwnd == surface->hwnd)
++    {
++        process_wayland.touch.focused_hwnd = NULL;
++        process_wayland.touch.down_serial = 0;
++    }
++    pthread_mutex_unlock(&process_wayland.touch.mutex);
++
+     wayland_surface_clear_role(surface);
+ 
+     if (surface->wp_alpha_modifier_surface_v1)
+diff --git a/dlls/winewayland.drv/wayland_touch.c b/dlls/winewayland.drv/wayland_touch.c
+new file mode 100644
+index 0000000..635a23f
+--- /dev/null
++++ b/dlls/winewayland.drv/wayland_touch.c
+@@ -0,0 +1,368 @@
++/*
++ * Wayland touch handling
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <math.h>
++#include <stdlib.h>
++
++#include "waylanddrv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
++
++struct wayland_touch_point
++{
++    struct wl_list link;
++    int32_t id;
++    uint16_t pointer_id;
++    HWND hwnd;
++    POINT screen;
++    uint32_t down_serial;
++};
++
++static struct wayland_touch_point *wayland_touch_find_point_locked(struct wayland_touch *touch,
++                                                                   int32_t id)
++{
++    struct wayland_touch_point *point;
++
++    wl_list_for_each(point, &touch->points, link)
++    {
++        if (point->id == id) return point;
++    }
++
++    return NULL;
++}
++
++static BOOL wayland_touch_pointer_id_in_use_locked(struct wayland_touch *touch, uint16_t pointer_id)
++{
++    struct wayland_touch_point *point;
++
++    wl_list_for_each(point, &touch->points, link)
++    {
++        if (point->pointer_id == pointer_id) return TRUE;
++    }
++
++    return FALSE;
++}
++
++/* Pointer IDs 0 (invalid) and 1 (mouse) are reserved by Win32. */
++static uint16_t wayland_touch_alloc_pointer_id_locked(struct wayland_touch *touch)
++{
++    uint16_t id = touch->next_pointer_id;
++
++    do
++    {
++        if (id < 2) id = 2;
++        if (!wayland_touch_pointer_id_in_use_locked(touch, id))
++        {
++            touch->next_pointer_id = id + 1 < 2 ? 2 : id + 1;
++            return id;
++        }
++        id++;
++    } while (id != touch->next_pointer_id);
++
++    return 2;
++}
++
++static BOOL touch_surface_to_screen(HWND hwnd, wl_fixed_t sx, wl_fixed_t sy, POINT *out)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    RECT window_rect;
++    double scale;
++    POINT screen;
++
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    if (!(surface = data->wayland_surface))
++    {
++        wayland_win_data_release(data);
++        return FALSE;
++    }
++
++    window_rect = surface->window.rect;
++    scale = surface->window.scale;
++    wayland_win_data_release(data);
++
++    screen.x = window_rect.left + (int)lround(wl_fixed_to_double(sx) * scale);
++    screen.y = window_rect.top + (int)lround(wl_fixed_to_double(sy) * scale);
++
++    if (window_rect.right > window_rect.left)
++    {
++        if (screen.x >= window_rect.right) screen.x = window_rect.right - 1;
++        else if (screen.x < window_rect.left) screen.x = window_rect.left;
++    }
++    if (window_rect.bottom > window_rect.top)
++    {
++        if (screen.y >= window_rect.bottom) screen.y = window_rect.bottom - 1;
++        else if (screen.y < window_rect.top) screen.y = window_rect.top;
++    }
++
++    *out = screen;
++    return TRUE;
++}
++
++static void send_touch_input(HWND hwnd, uint16_t pointer_id, UINT msg, WORD flags, POINT screen)
++{
++    RECT virtual = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
++    INPUT input = {.type = INPUT_HARDWARE};
++    LONG width = virtual.right - virtual.left;
++    LONG height = virtual.bottom - virtual.top;
++    LONG x, y;
++
++    x = width > 0 ? (LONG)(((INT64)(screen.x - virtual.left) * 65535 + width / 2) / width) : 0;
++    y = height > 0 ? (LONG)(((INT64)(screen.y - virtual.top) * 65535 + height / 2) / height) : 0;
++    if (x < 0) x = 0;
++    else if (x > 65535) x = 65535;
++    if (y < 0) y = 0;
++    else if (y > 65535) y = 65535;
++
++    input.hi.uMsg = msg;
++    input.hi.wParamL = pointer_id;
++    input.hi.wParamH = flags;
++
++    TRACE("hwnd=%p id=%u msg=%#x flags=%#x screen=%d,%d norm=%d,%d\n",
++          hwnd, pointer_id, msg, flags, (int)screen.x, (int)screen.y, (int)x, (int)y);
++
++    NtUserSendHardwareInput(hwnd, 0, &input, MAKELPARAM(x, y));
++}
++
++static void touch_handle_down(void *data, struct wl_touch *wl_touch,
++                              uint32_t serial, uint32_t time,
++                              struct wl_surface *wl_surface,
++                              int32_t id, wl_fixed_t sx, wl_fixed_t sy)
++{
++    struct wayland_touch *touch = &process_wayland.touch;
++    struct wayland_touch_point *point;
++    uint16_t pointer_id;
++    POINT screen;
++    HWND hwnd;
++
++    InterlockedExchange(&process_wayland.input_serial, serial);
++
++    if (!wl_surface) return;
++    hwnd = wl_surface_get_user_data(wl_surface);
++    if (!hwnd || !touch_surface_to_screen(hwnd, sx, sy, &screen)) return;
++
++    pthread_mutex_lock(&touch->mutex);
++    if (!(point = wayland_touch_find_point_locked(touch, id)))
++    {
++        if (!(point = calloc(1, sizeof(*point))))
++        {
++            pthread_mutex_unlock(&touch->mutex);
++            return;
++        }
++        point->id = id;
++        wl_list_insert(&touch->points, &point->link);
++    }
++    pointer_id = wayland_touch_alloc_pointer_id_locked(touch);
++    point->pointer_id = pointer_id;
++    point->hwnd = hwnd;
++    point->screen = screen;
++    point->down_serial = serial;
++    touch->focused_hwnd = hwnd;
++    touch->down_serial = serial;
++    pthread_mutex_unlock(&touch->mutex);
++
++    send_touch_input(hwnd, pointer_id, WM_POINTERDOWN,
++                     POINTER_MESSAGE_FLAG_NEW | POINTER_MESSAGE_FLAG_INRANGE |
++                     POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON |
++                     POINTER_MESSAGE_FLAG_CONFIDENCE, screen);
++}
++
++static void touch_handle_up(void *data, struct wl_touch *wl_touch,
++                            uint32_t serial, uint32_t time, int32_t id)
++{
++    struct wayland_touch *touch = &process_wayland.touch;
++    struct wayland_touch_point *point;
++    uint16_t pointer_id;
++    uint32_t down_serial;
++    POINT screen;
++    HWND hwnd;
++
++    InterlockedExchange(&process_wayland.input_serial, serial);
++
++    pthread_mutex_lock(&touch->mutex);
++    if (!(point = wayland_touch_find_point_locked(touch, id)))
++    {
++        pthread_mutex_unlock(&touch->mutex);
++        return;
++    }
++    hwnd = point->hwnd;
++    pointer_id = point->pointer_id;
++    screen = point->screen;
++    down_serial = point->down_serial;
++    wl_list_remove(&point->link);
++    free(point);
++
++    if (touch->down_serial == down_serial) touch->down_serial = 0;
++    if (wl_list_empty(&touch->points))
++    {
++        touch->focused_hwnd = NULL;
++        touch->down_serial = 0;
++    }
++    pthread_mutex_unlock(&touch->mutex);
++
++    send_touch_input(hwnd, pointer_id, WM_POINTERUP,
++                     POINTER_MESSAGE_FLAG_CONFIDENCE, screen);
++}
++
++static void touch_handle_motion(void *data, struct wl_touch *wl_touch,
++                                uint32_t time, int32_t id,
++                                wl_fixed_t sx, wl_fixed_t sy)
++{
++    struct wayland_touch *touch = &process_wayland.touch;
++    struct wayland_touch_point *point;
++    uint16_t pointer_id;
++    POINT screen;
++    HWND hwnd;
++
++    pthread_mutex_lock(&touch->mutex);
++    if (!(point = wayland_touch_find_point_locked(touch, id)))
++    {
++        pthread_mutex_unlock(&touch->mutex);
++        return;
++    }
++    hwnd = point->hwnd;
++    pointer_id = point->pointer_id;
++    pthread_mutex_unlock(&touch->mutex);
++
++    if (!hwnd || !touch_surface_to_screen(hwnd, sx, sy, &screen)) return;
++
++    pthread_mutex_lock(&touch->mutex);
++    if ((point = wayland_touch_find_point_locked(touch, id)) && point->pointer_id == pointer_id)
++        point->screen = screen;
++    pthread_mutex_unlock(&touch->mutex);
++
++    send_touch_input(hwnd, pointer_id, WM_POINTERUPDATE,
++                     POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT |
++                     POINTER_MESSAGE_FLAG_FIRSTBUTTON | POINTER_MESSAGE_FLAG_CONFIDENCE,
++                     screen);
++}
++
++static void touch_handle_frame(void *data, struct wl_touch *wl_touch)
++{
++}
++
++static void cancel_touch_points(struct wl_list *points)
++{
++    struct wayland_touch_point *point, *tmp;
++
++    wl_list_for_each_safe(point, tmp, points, link)
++    {
++        wl_list_remove(&point->link);
++        send_touch_input(point->hwnd, point->pointer_id, WM_POINTERUP,
++                         POINTER_MESSAGE_FLAG_CONFIDENCE | POINTER_MESSAGE_FLAG_CANCELED,
++                         point->screen);
++        free(point);
++    }
++}
++
++static void touch_handle_cancel(void *data, struct wl_touch *wl_touch)
++{
++    struct wayland_touch *touch = &process_wayland.touch;
++    struct wl_list cancelled;
++
++    TRACE("\n");
++
++    wl_list_init(&cancelled);
++    pthread_mutex_lock(&touch->mutex);
++    wl_list_insert_list(&cancelled, &touch->points);
++    wl_list_init(&touch->points);
++    touch->focused_hwnd = NULL;
++    touch->down_serial = 0;
++    pthread_mutex_unlock(&touch->mutex);
++
++    cancel_touch_points(&cancelled);
++}
++
++#ifdef WL_TOUCH_SHAPE_SINCE_VERSION
++static void touch_handle_shape(void *data, struct wl_touch *wl_touch,
++                               int32_t id, wl_fixed_t major, wl_fixed_t minor)
++{
++}
++#endif
++
++#ifdef WL_TOUCH_ORIENTATION_SINCE_VERSION
++static void touch_handle_orientation(void *data, struct wl_touch *wl_touch,
++                                     int32_t id, wl_fixed_t orientation)
++{
++}
++#endif
++
++static const struct wl_touch_listener touch_listener =
++{
++    touch_handle_down,
++    touch_handle_up,
++    touch_handle_motion,
++    touch_handle_frame,
++    touch_handle_cancel,
++#ifdef WL_TOUCH_SHAPE_SINCE_VERSION
++    touch_handle_shape,
++#endif
++#ifdef WL_TOUCH_ORIENTATION_SINCE_VERSION
++    touch_handle_orientation,
++#endif
++};
++
++void wayland_touch_init(struct wl_touch *wl_touch)
++{
++    struct wayland_touch *touch = &process_wayland.touch;
++
++    pthread_mutex_lock(&touch->mutex);
++    touch->wl_touch = wl_touch;
++    if (touch->next_pointer_id < 2) touch->next_pointer_id = 2;
++    touch->focused_hwnd = NULL;
++    touch->down_serial = 0;
++    pthread_mutex_unlock(&touch->mutex);
++
++    wl_touch_add_listener(wl_touch, &touch_listener, NULL);
++}
++
++void wayland_touch_deinit(void)
++{
++    struct wayland_touch *touch = &process_wayland.touch;
++    struct wl_touch *wl_touch;
++    struct wl_list cancelled;
++
++    wl_list_init(&cancelled);
++    pthread_mutex_lock(&touch->mutex);
++    wl_touch = touch->wl_touch;
++    touch->wl_touch = NULL;
++    wl_list_insert_list(&cancelled, &touch->points);
++    wl_list_init(&touch->points);
++    touch->focused_hwnd = NULL;
++    touch->down_serial = 0;
++    pthread_mutex_unlock(&touch->mutex);
++
++    if (wl_touch)
++    {
++#ifdef WL_TOUCH_RELEASE_SINCE_VERSION
++        if (wl_touch_get_version(wl_touch) >= WL_TOUCH_RELEASE_SINCE_VERSION)
++            wl_touch_release(wl_touch);
++        else
++#endif
++            wl_touch_destroy(wl_touch);
++    }
++
++    cancel_touch_points(&cancelled);
++}
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index ca0c9fb..8837696 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -125,6 +125,16 @@ struct wayland_pointer
+     pthread_mutex_t mutex;
+ };
+ 
++struct wayland_touch
++{
++    struct wl_touch *wl_touch;
++    struct wl_list points;
++    uint16_t next_pointer_id;
++    HWND focused_hwnd;
++    uint32_t down_serial;
++    pthread_mutex_t mutex;
++};
++
+ struct wayland_text_input
+ {
+     struct zwp_text_input_v3 *zwp_text_input_v3;
+@@ -191,6 +201,7 @@ struct wayland
+     struct wayland_seat seat;
+     struct wayland_keyboard keyboard;
+     struct wayland_pointer pointer;
++    struct wayland_touch touch;
+     struct wayland_text_input text_input;
+     struct wayland_data_device data_device;
+ #ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+@@ -429,6 +440,13 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer);
+ void wayland_pointer_deinit(void);
+ void wayland_pointer_clear_constraint(void);
+ 
++/**********************************************************************
++ *          Wayland touch
++ */
++
++void wayland_touch_init(struct wl_touch *wl_touch);
++void wayland_touch_deinit(void);
++
+ /**********************************************************************
+  *          Wayland text input
+  */
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 12bf464..a75e4b7 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -446,7 +446,7 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+  * once per button press. edges is 0 for a move.
+  */
+ static void wayland_surface_begin_app_drag(struct wayland_surface *surface, uint32_t button_serial,
+-                                           enum xdg_toplevel_resize_edge edges)
++                                           enum xdg_toplevel_resize_edge edges, BOOL is_touch)
+ {
+     static uint32_t last_serial;
+     INPUT input = {0};
+@@ -454,7 +454,7 @@ static void wayland_surface_begin_app_drag(struct wayland_surface *surface, uint
+     if (button_serial == last_serial) return;
+     last_serial = button_serial;
+ 
+-    TRACE("hwnd=%p serial=%u edges=%#x\n", surface->hwnd, button_serial, edges);
++    TRACE("hwnd=%p serial=%u edges=%#x is_touch=%d\n", surface->hwnd, button_serial, edges, is_touch);
+ 
+     pthread_mutex_lock(&process_wayland.seat.mutex);
+     if (process_wayland.seat.wl_seat && edges)
+@@ -464,6 +464,14 @@ static void wayland_surface_begin_app_drag(struct wayland_surface *surface, uint
+     pthread_mutex_unlock(&process_wayland.seat.mutex);
+     wl_display_flush(process_wayland.wl_display);
+ 
++    if (is_touch)
++    {
++        pthread_mutex_lock(&process_wayland.touch.mutex);
++        process_wayland.touch.down_serial = 0;
++        pthread_mutex_unlock(&process_wayland.touch.mutex);
++        return;
++    }
++
+     /* The compositor consumes the button release that ends the drag, so end
+      * the app's own drag now, or it keeps waiting for the release. */
+     pthread_mutex_lock(&process_wayland.pointer.mutex);
+@@ -483,16 +491,28 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     struct wayland_win_data *data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+     uint32_t button_serial = 0;
++    BOOL is_touch_drag = FALSE;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+ 
+-    /* Read the pointer state before locking win_data, as in WAYLAND_SysCommand. */
++    /* Read the pointer/touch state before locking win_data, as in WAYLAND_SysCommand. */
+     if (!(swp_flags & SWP_NOMOVE))
+     {
+         pthread_mutex_lock(&process_wayland.pointer.mutex);
+         if (process_wayland.pointer.focused_hwnd == hwnd)
+             button_serial = process_wayland.pointer.button_serial;
+         pthread_mutex_unlock(&process_wayland.pointer.mutex);
++
++        if (!button_serial)
++        {
++            pthread_mutex_lock(&process_wayland.touch.mutex);
++            if (process_wayland.touch.focused_hwnd == hwnd && process_wayland.touch.down_serial)
++            {
++                button_serial = process_wayland.touch.down_serial;
++                is_touch_drag = TRUE;
++            }
++            pthread_mutex_unlock(&process_wayland.touch.mutex);
++        }
+     }
+ 
+     /* Get the managed state with win_data unlocked, as is_window_managed
+@@ -516,7 +536,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+             new->bottom - new->top == old->bottom - old->top)
+         {
+             if (new->left != old->left || new->top != old->top)
+-                wayland_surface_begin_app_drag(data->wayland_surface, button_serial, 0);
++                wayland_surface_begin_app_drag(data->wayland_surface, button_serial, 0, is_touch_drag);
+         }
+         /* Restoring from fullscreen when a drag starts is not an edge resize. */
+         else if (!data->is_fullscreen)
+@@ -532,7 +552,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+             if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) && (edges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM))
+                 edges = 0;
+ 
+-            if (edges) wayland_surface_begin_app_drag(data->wayland_surface, button_serial, edges);
++            if (edges) wayland_surface_begin_app_drag(data->wayland_surface, button_serial, edges, is_touch_drag);
+         }
+     }
+ 
+@@ -1013,6 +1033,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+         button_serial = 0;
+     pthread_mutex_unlock(&process_wayland.pointer.mutex);
+ 
++    if (!button_serial)
++    {
++        pthread_mutex_lock(&process_wayland.touch.mutex);
++        if (process_wayland.touch.focused_hwnd == hwnd)
++            button_serial = process_wayland.touch.down_serial;
++        pthread_mutex_unlock(&process_wayland.touch.mutex);
++    }
++
+     if (command == SC_MOVE || command == SC_SIZE)
+     {
+         if ((data = wayland_win_data_get(hwnd)))
