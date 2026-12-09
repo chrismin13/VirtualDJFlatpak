@@ -21,6 +21,22 @@ works afterwards.
 Standalone `.flatpak` bundles (without wrapper auto-updates) are also attached to
 [GitHub Releases](https://github.com/chrismin13/VirtualDJFlatpak/releases/latest).
 
+### Controllers & audio
+
+- **MIDI controllers** work out of the box.
+- **HID controllers and jog wheel displays** need a one-time host udev rule
+  (Flatpaks can't write to `/etc/udev/rules.d`), then replug:
+
+  ```sh
+  sudo curl -fsSL https://raw.githubusercontent.com/chrismin13/VirtualDJFlatpak/main/udev/70-dj-controllers.rules \
+    -o /etc/udev/rules.d/70-dj-controllers.rules
+  sudo udevadm control --reload && sudo udevadm trigger
+  ```
+
+  Add your USB vendor ID (from `lsusb`) if it's missing.
+- **Low-latency audio:** pick **ASIO → WineASIO** in VirtualDJ's audio settings
+  (preconfigured at `PIPEWIRE_QUANTUM=256/48000`).
+
 ## What's inside
 
 | Component | Why |
@@ -73,31 +89,11 @@ its generic compute shaders (VKD3D-Proton doesn't provide AMD's tuned
 The DirectML → VKD3D-Proton → Vulkan path itself initialises fine, so a
 dedicated GPU may work; that is untested.
 
-## Controllers
-
-- **MIDI controllers** work out of the box.
-- **HID controllers and jog wheel displays** need the device nodes to be
-  readable by your user. Install the udev rule once:
-
-  ```sh
-  sudo curl -fsSL https://raw.githubusercontent.com/chrismin13/VirtualDJFlatpak/main/udev/70-dj-controllers.rules \
-    -o /etc/udev/rules.d/70-dj-controllers.rules
-  sudo udevadm control --reload && sudo udevadm trigger
-  ```
-
-  then replug the controller. Add your vendor ID (from `lsusb`) if it's missing.
-- **Audio:** pick **ASIO → WineASIO** in VirtualDJ's audio settings for low
-  latency through PipeWire. Set the buffer with e.g.
-  `flatpak override --user --env=PIPEWIRE_QUANTUM=256/48000 com.virtualdj.VirtualDJ`.
-
 ## Files
 
-The sandbox can read `~/Music`, `~/Documents`, `~/Downloads`, `~/Videos` and
-removable drives (`/run/media`, `/media`, `/mnt`). To add another folder:
-
-```sh
-flatpak override --user --filesystem=/path/to/music com.virtualdj.VirtualDJ
-```
+The sandbox exposes `~/Music`, `~/Documents`, `~/Downloads`, `~/Videos`, and
+removable drives (`/run/media`, `/media`, `/mnt`). Override `PIPEWIRE_QUANTUM`
+or add another folder with `flatpak override --user` if needed.
 
 ## Build from source
 

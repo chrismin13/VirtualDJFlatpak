@@ -7,196 +7,406 @@
   <link rel="icon" type="image/svg+xml" href="icon.svg">
   <style>
     :root {
-      color-scheme: dark;
-      --bg: #0c0d10;
-      --surface: #16181d;
-      --border: #262932;
-      --text: #eef0f4;
-      --muted: #9aa0ae;
-      --accent: #e8443a;
-      --accent-hover: #f05a50;
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --code-bg: #f4f5f7;
+      --border: #e1e4ea;
+      --text: #14161a;
+      --muted: #5a6270;
+      --accent: #d9382e;
+      --accent-hover: #be2d24;
+      --ok: #1f7a3f;
+      --warn: #a05e00;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0e1014;
+        --code-bg: #161920;
+        --border: #242934;
+        --text: #e8ebf0;
+        --muted: #939ba8;
+        --accent: #e8443a;
+        --accent-hover: #f25950;
+        --ok: #46c072;
+        --warn: #e5a93c;
+      }
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 2rem 1.25rem;
-      background: radial-gradient(circle at top, #1a1c24 0%, var(--bg) 60%);
+      background: var(--bg);
       color: var(--text);
-      font: 16px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font: 15px/1.65 var(--sans);
     }
-    main {
-      width: 100%;
-      max-width: 640px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 2rem;
+    .wrap {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 3.5rem;
     }
+
     header {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
+      justify-content: space-between;
       gap: 1rem;
-      margin-bottom: 1rem;
+      padding-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
     }
-    header img {
-      width: 56px;
-      height: 56px;
-      flex: none;
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
     }
-    h1 {
-      margin: 0;
-      font-size: 1.5rem;
-      line-height: 1.2;
-    }
-    .tag {
-      display: inline-block;
-      margin-top: 0.25rem;
-      font-size: 0.8rem;
-      color: var(--muted);
-    }
-    p {
-      margin: 0.75rem 0;
-      color: var(--muted);
-    }
-    .actions {
+    .brand img { width: 38px; height: 38px; flex: none; }
+    .brand h1 { margin: 0; font-size: 1.35rem; line-height: 1.2; letter-spacing: -0.015em; }
+    .brand small { display: block; color: var(--muted); font-size: 0.85rem; }
+
+    nav {
       display: flex;
       flex-wrap: wrap;
-      gap: 0.75rem;
-      margin: 1.5rem 0;
+      align-items: center;
+      gap: 1rem;
+      font-size: 0.9rem;
     }
-    .btn {
+    nav a {
       display: inline-flex;
       align-items: center;
-      justify-content: center;
-      gap: 0.45rem;
-      padding: 0.7rem 1.15rem;
-      border-radius: 10px;
-      font-weight: 600;
+      gap: 0.35rem;
+      color: var(--muted);
       text-decoration: none;
-      transition: background 0.15s ease, border-color 0.15s ease;
     }
-    .btn svg {
-      width: 18px;
-      height: 18px;
-      fill: currentColor;
-      flex: none;
-    }
-    .btn-primary {
+    nav a:hover { color: var(--text); }
+    nav a svg { width: 15px; height: 15px; fill: currentColor; }
+    nav a.primary {
       background: var(--accent);
       color: #fff;
+      padding: 0.45rem 0.85rem;
+      border-radius: 5px;
+      font-weight: 600;
     }
-    .btn-primary:hover {
-      background: var(--accent-hover);
-    }
-    .btn-secondary {
-      background: transparent;
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-    .btn-secondary:hover {
-      border-color: var(--muted);
-    }
-    .cmd-label {
-      font-size: 0.85rem;
+    nav a.primary:hover { background: var(--accent-hover); color: #fff; }
+
+    section { margin-top: 2.25rem; }
+    h2 {
+      margin: 0 0 0.7rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
       color: var(--muted);
-      margin-bottom: 0.4rem;
     }
+    p { margin: 0.4rem 0; color: var(--muted); }
+    p strong { color: var(--text); }
+    a { color: var(--text); text-underline-offset: 2px; }
+
+    code { font-family: var(--mono); font-size: 0.86em; }
     .cmd {
       display: flex;
       align-items: center;
-      gap: 0.5rem;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 0.7rem 0.85rem;
+      gap: 0.6rem;
+      background: var(--code-bg);
+      border-left: 2px solid var(--accent);
+      padding: 0.65rem 0.85rem;
+      margin: 0.6rem 0;
     }
-    code {
+    .cmd.subtle { border-left-color: var(--border); }
+    .cmd code {
       flex: 1;
       overflow-x: auto;
-      font: 0.88rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      color: var(--text);
       white-space: nowrap;
+      font-size: 0.84rem;
     }
     .copy {
       flex: none;
-      background: var(--surface);
-      color: var(--text);
+      background: transparent;
+      color: var(--muted);
       border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 0.35rem 0.65rem;
-      font: inherit;
-      font-size: 0.8rem;
+      border-radius: 4px;
+      padding: 0.2rem 0.5rem;
+      font: 0.75rem/1.3 var(--sans);
       cursor: pointer;
     }
-    .copy:hover {
-      border-color: var(--muted);
+    .copy:hover { color: var(--text); border-color: var(--muted); }
+
+    pre {
+      margin: 0.6rem 0;
+      padding: 0.75rem 0.9rem;
+      background: var(--code-bg);
+      border-left: 2px solid var(--border);
+      overflow-x: auto;
+      font: 0.83rem/1.6 var(--mono);
     }
+
+    .flow {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 1.25rem;
+      margin-top: 1rem;
+      padding-top: 0.9rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.86rem;
+    }
+    .flow-num {
+      font: 0.75rem/1 var(--mono);
+      color: var(--accent);
+      margin-bottom: 0.2rem;
+    }
+    .flow strong { display: block; color: var(--text); margin-bottom: 0.15rem; }
+    .flow span { color: var(--muted); }
+
+    .diagram {
+      width: 100%;
+      height: auto;
+      display: block;
+      margin: 0.5rem 0 0;
+    }
+    .diagram text { font-family: var(--mono); fill: var(--text); }
+    .diagram text.sub { font-family: var(--sans); fill: var(--muted); }
+    .diagram .line { stroke: var(--border); stroke-width: 1.25; fill: none; }
+    .diagram .node { fill: none; stroke: var(--border); stroke-width: 1.25; }
+    .diagram .node-hi { fill: none; stroke: var(--accent); stroke-width: 1.25; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.6rem 0.75rem 0.6rem 0;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; }
+    td:first-child { font-weight: 600; white-space: nowrap; }
+    td:nth-child(2) { white-space: nowrap; }
+    td:last-child { padding-right: 0; color: var(--muted); }
+    td:last-child code { color: var(--text); }
+    .dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 0.4rem;
+      vertical-align: middle;
+    }
+    .dot-ok { background: var(--ok); }
+    .dot-warn { background: var(--warn); }
+
+    dl {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 0.35rem 1rem;
+      margin: 0.75rem 0 0;
+      font-size: 0.85rem;
+    }
+    dt { color: var(--muted); }
+    dd { margin: 0; overflow-wrap: anywhere; }
+
     footer {
-      margin-top: 1.5rem;
+      margin-top: 2.75rem;
       padding-top: 1rem;
       border-top: 1px solid var(--border);
-      font-size: 0.85rem;
+      font-size: 0.82rem;
       color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.5rem;
     }
-    footer a {
-      color: var(--text);
-      text-decoration: underline;
-      text-underline-offset: 2px;
+
+    @media (max-width: 640px) {
+      .flow { grid-template-columns: 1fr; gap: 0.85rem; }
+      td:first-child { white-space: normal; }
     }
   </style>
 </head>
 <body>
-  <main>
+  <div class="wrap">
     <header>
-      <img src="icon.svg" alt="VirtualDJ Flatpak icon">
-      <div>
-        <h1>VirtualDJ Flatpak</h1>
-        <span class="tag">Unofficial Linux Flatpak repository</span>
+      <div class="brand">
+        <img src="icon.svg" alt="">
+        <div>
+          <h1>VirtualDJ Flatpak</h1>
+          <small>Unofficial Linux Flatpak wrapper — nothing proprietary bundled</small>
+        </div>
       </div>
+      <nav>
+        <a class="primary" href="com.virtualdj.VirtualDJ.flatpakref">Install .flatpakref</a>
+        <a href="https://github.com/chrismin13/VirtualDJFlatpak">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+          GitHub
+        </a>
+        <a href="https://github.com/chrismin13/VirtualDJFlatpak/releases/latest">Releases</a>
+      </nav>
     </header>
 
-    <p>
-      Runs the Windows version of VirtualDJ in a Flatpak sandbox with Wine (Wayland),
-      DXVK, VKD3D-Proton, and WineASIO. Nothing proprietary is bundled — the official
-      installer is downloaded from virtualdj.com on first launch.
-    </p>
+    <section>
+      <h2>Install</h2>
+      <div class="cmd">
+        <code id="install-cmd">flatpak install --user https://vdjflatpak.chrismin13.com/com.virtualdj.VirtualDJ.flatpakref</code>
+        <button class="copy" type="button" data-copy="install-cmd">Copy</button>
+      </div>
+      <div class="flow">
+        <div>
+          <div class="flow-num">01</div>
+          <strong>Install the repo</strong>
+          <span>Via GNOME Software / Discover (<code>.flatpakref</code>) or the command above.</span>
+        </div>
+        <div>
+          <div class="flow-num">02</div>
+          <strong>First launch</strong>
+          <span>Downloads the official VirtualDJ installer (~560 MB) from virtualdj.com.</span>
+        </div>
+        <div>
+          <div class="flow-num">03</div>
+          <strong>Auto-updates</strong>
+          <span>Wrapper updates via <code>flatpak update</code>; VirtualDJ updates in-app.</span>
+        </div>
+      </div>
+    </section>
 
-    <div class="actions">
-      <a class="btn btn-primary" href="com.virtualdj.VirtualDJ.flatpakref">Install Flatpak</a>
-      <a class="btn btn-secondary" href="https://github.com/chrismin13/VirtualDJFlatpak">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-        GitHub
-      </a>
-      <a class="btn btn-secondary" href="https://github.com/chrismin13/VirtualDJFlatpak/releases/latest">Releases</a>
-    </div>
+    <section id="hid">
+      <h2>HID controllers &amp; jog screens (optional)</h2>
+      <p>
+        Plain MIDI controllers work out of the box. For <strong>HID / jog-display controllers</strong>,
+        Linux requires a one-time host udev rule (Flatpak can't write to <code>/etc/udev/rules.d</code>), then replug:
+      </p>
+      <div class="cmd subtle">
+        <code id="udev-cmd">sudo curl -fsSL https://raw.githubusercontent.com/chrismin13/VirtualDJFlatpak/main/udev/70-dj-controllers.rules -o /etc/udev/rules.d/70-dj-controllers.rules &amp;&amp; sudo udevadm control --reload &amp;&amp; sudo udevadm trigger</code>
+        <button class="copy" type="button" data-copy="udev-cmd">Copy</button>
+      </div>
+    </section>
 
-    <div class="cmd-label">Or install from the terminal (includes automatic Flatpak updates):</div>
-    <div class="cmd">
-      <code id="install-cmd">flatpak install --user https://vdjflatpak.chrismin13.com/com.virtualdj.VirtualDJ.flatpakref</code>
-      <button class="copy" type="button" id="copy-btn">Copy</button>
-    </div>
+    <section>
+      <h2>How it runs</h2>
+      <svg class="diagram" viewBox="0 0 720 218" role="img" aria-label="Architecture diagram: VirtualDJ x64 runs on Wine 11.20 Wayland, routing display to Wayland, D3D11/12 to DXVK and VKD3D-Proton on Vulkan, audio to WineASIO on PipeWire JACK, and controllers to ALSA MIDI and hidraw">
+        <rect class="node-hi" x="195" y="4" width="330" height="36" rx="2"/>
+        <text x="360" y="21" text-anchor="middle" font-size="12" font-weight="700">VirtualDJ (Windows x64)</text>
+        <text class="sub" x="360" y="34" text-anchor="middle" font-size="10.5">isolated Wine prefix · org.freedesktop.Platform 25.08</text>
+
+        <line class="line" x1="360" y1="40" x2="360" y2="62"/>
+
+        <rect class="node" x="145" y="62" width="430" height="36" rx="2"/>
+        <text x="360" y="79" text-anchor="middle" font-size="12" font-weight="700">Wine 11.20 (64-bit) + 7 patches</text>
+        <text class="sub" x="360" y="92" text-anchor="middle" font-size="10.5">native Wayland driver · IsEnclaveTypeSupported · MIDI loopback filter</text>
+
+        <line class="line" x1="360" y1="98" x2="360" y2="114"/>
+        <line class="line" x1="86" y1="114" x2="634" y2="114"/>
+        <line class="line" x1="86" y1="114" x2="86" y2="128"/>
+        <line class="line" x1="268" y1="114" x2="268" y2="128"/>
+        <line class="line" x1="452" y1="114" x2="452" y2="128"/>
+        <line class="line" x1="634" y1="114" x2="634" y2="128"/>
+
+        <rect class="node" x="4" y="128" width="164" height="44" rx="2"/>
+        <text x="86" y="146" text-anchor="middle" font-size="11.5" font-weight="700">Wayland</text>
+        <text class="sub" x="86" y="162" text-anchor="middle" font-size="10">per-monitor scaling</text>
+
+        <rect class="node" x="186" y="128" width="164" height="44" rx="2"/>
+        <text x="268" y="146" text-anchor="middle" font-size="11" font-weight="700">DXVK / VKD3D-Proton</text>
+        <text class="sub" x="268" y="162" text-anchor="middle" font-size="10">3.1.1 &amp; 3.0.1 → Vulkan</text>
+
+        <rect class="node" x="370" y="128" width="164" height="44" rx="2"/>
+        <text x="452" y="146" text-anchor="middle" font-size="11.5" font-weight="700">WineASIO 1.3.0</text>
+        <text class="sub" x="452" y="162" text-anchor="middle" font-size="10">ASIO → PipeWire JACK</text>
+
+        <rect class="node" x="552" y="128" width="164" height="44" rx="2"/>
+        <text x="634" y="146" text-anchor="middle" font-size="11.5" font-weight="700">ALSA + /dev/hidraw</text>
+        <text class="sub" x="634" y="162" text-anchor="middle" font-size="10">MIDI &amp; HID controllers</text>
+
+        <line class="line" x1="86" y1="172" x2="86" y2="190"/>
+        <line class="line" x1="268" y1="172" x2="268" y2="190"/>
+        <line class="line" x1="452" y1="172" x2="452" y2="190"/>
+        <line class="line" x1="634" y1="172" x2="634" y2="190"/>
+
+        <text class="sub" x="86" y="206" text-anchor="middle" font-size="10.5">Compositor</text>
+        <text class="sub" x="268" y="206" text-anchor="middle" font-size="10.5">GPU / Vulkan</text>
+        <text class="sub" x="452" y="206" text-anchor="middle" font-size="10.5">PipeWire</text>
+        <text class="sub" x="634" y="206" text-anchor="middle" font-size="10.5">Kernel / udev</text>
+      </svg>
+    </section>
+
+    <section>
+      <h2>Status &amp; known issues</h2>
+      <table>
+        <thead>
+          <tr><th>Area</th><th>Status</th><th>Details</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Wayland &amp; multi-monitor</td>
+            <td><span class="dot dot-ok"></span>Fixed</td>
+            <td>Avoids XWayland popup flicker and stuck input grabs. Patches fix fullscreen monitor selection, drags, resizes, and cross-monitor moves. <code>VDJ_WINE_DRIVER=x11</code> is still available.</td>
+          </tr>
+          <tr>
+            <td>Low-latency audio</td>
+            <td><span class="dot dot-ok"></span>Built in</td>
+            <td>Pick <strong>ASIO → WineASIO</strong> in VirtualDJ settings (preconfigured at <code>256/48000</code> on PipeWire).</td>
+          </tr>
+          <tr>
+            <td>MIDI controllers</td>
+            <td><span class="dot dot-ok"></span>Works</td>
+            <td>Loopback MIDI ports are hidden to stop feedback floods (override with <code>WINEALSA_SHOW_ALL_MIDI_PORTS=1</code>). Wine 11.20 also avoids the Wine 11.0 Flatpak MIDI freeze.</td>
+          </tr>
+          <tr>
+            <td>Experimental skin engine</td>
+            <td><span class="dot dot-ok"></span>Default off</td>
+            <td>Flickers and drops clicks under Wine, so <code>auto</code> is turned off at launch; choosing "yes" in VirtualDJ settings is respected.</td>
+          </tr>
+          <tr>
+            <td>HID &amp; jog screens</td>
+            <td><span class="dot dot-warn"></span>udev rule</td>
+            <td>Needs the one-time host <a href="#hid">udev rule above</a>, then replug.</td>
+          </tr>
+          <tr>
+            <td>Stems</td>
+            <td><span class="dot dot-warn"></span>CPU only*</td>
+            <td>CPU stems work. Forcing GPU stems on integrated AMD Vega hangs the GPU (hits the 2s <code>amdgpu.lockup_timeout</code>); dedicated GPUs are untested.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Troubleshooting</h2>
+      <pre>flatpak run com.virtualdj.VirtualDJ --winecfg           # Wine settings
+flatpak run com.virtualdj.VirtualDJ --install x.msi     # reinstall / specific build
+flatpak kill com.virtualdj.VirtualDJ                    # force quit (separate PID namespace)
+flatpak run --env=VDJ_NO_DXVK=1 com.virtualdj.VirtualDJ # Wine's built-in D3D</pre>
+      <dl>
+        <dt>Logs</dt>
+        <dd><code>~/.var/app/com.virtualdj.VirtualDJ/cache/logs/virtualdj.log</code></dd>
+        <dt>Wine prefix</dt>
+        <dd><code>~/.var/app/com.virtualdj.VirtualDJ/data/wine</code></dd>
+        <dt>VDJ data</dt>
+        <dd><code>~/.var/app/com.virtualdj.VirtualDJ/data/wine/drive_c/users/&lt;you&gt;/AppData/Local/VirtualDJ</code></dd>
+      </dl>
+    </section>
 
     <footer>
-      Not affiliated with Atomix Productions / VirtualDJ.
-      See the <a href="https://github.com/chrismin13/VirtualDJFlatpak#readme">README</a>
-      for controller udev rules, WineASIO setup, and troubleshooting.
+      <span>Not affiliated with Atomix Productions / VirtualDJ.</span>
+      <span>
+        <a href="https://github.com/chrismin13/VirtualDJFlatpak">Source, patches &amp; build instructions</a> &middot;
+        <a href="https://github.com/chrismin13/VirtualDJFlatpak/releases/latest">Offline .flatpak bundle</a>
+      </span>
     </footer>
-  </main>
+  </div>
 
   <script>
-    const btn = document.getElementById('copy-btn');
-    const cmd = document.getElementById('install-cmd').textContent;
-    btn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(cmd);
-        btn.textContent = 'Copied';
-        setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
-      } catch {
-        btn.textContent = 'Select & copy';
-      }
+    document.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const text = document.getElementById(btn.dataset.copy).textContent;
+        try {
+          await navigator.clipboard.writeText(text);
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+        } catch {
+          btn.textContent = 'Failed';
+        }
+      });
     });
   </script>
 </body>

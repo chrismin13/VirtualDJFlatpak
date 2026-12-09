@@ -14,6 +14,7 @@
 #   VDJ_WINE_DRIVER=wayland|x11   Wine graphics driver (default: wayland; under X11
 #                                 VirtualDJ's popups flicker and it can hold on to input)
 #   VDJ_NO_DXVK=1                 use Wine's own D3D11/D3D12 instead of DXVK/VKD3D-Proton
+#   PIPEWIRE_QUANTUM              PipeWire buffer size for WineASIO (default: 256/48000)
 set -euo pipefail
 
 DATA=/app/share/virtualdj-flatpak
@@ -23,6 +24,7 @@ VDJ_DL_URL=https://virtualdj.com/download/pc
 
 export WINEPREFIX="${WINEPREFIX:-$XDG_DATA_HOME/wine}"
 export WINEDEBUG="${WINEDEBUG:--all}"
+export PIPEWIRE_QUANTUM="${PIPEWIRE_QUANTUM:-256/48000}"
 # VirtualDJ needs neither Mono nor Gecko; stop wineboot from offering to download them
 export WINEDLLOVERRIDES="mscoree=;mshtml=${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 
