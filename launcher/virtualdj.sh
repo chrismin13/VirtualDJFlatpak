@@ -74,12 +74,154 @@ apply_vdj_defaults() {
     fi
 }
 
+download_vdj() {
+    local url="$1" dest="$2"
+    if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || ! command -v zenity >/dev/null 2>&1; then
+        notify "Downloading VirtualDJ" "Fetching the latest installer from virtualdj.com…"
+        if ! curl -fL --retry 3 -o "$dest" "$url"; then
+            rm -f "$dest"
+            return 1
+        fi
+        return 0
+    fi
+
+    echo "virtualdj: Downloading VirtualDJ installer from $url…" >&2
+
+    local dir curl_fifo zenity_fifo
+    dir="$(mktemp -d)"
+    curl_fifo="$dir/curl"
+    zenity_fifo="$dir/zenity"
+    mkfifo "$curl_fifo" "$zenity_fifo"
+
+    local zenity_pid="" awk_pid="" curl_pid=""
+    trap '
+        [ -n "$curl_pid" ] && kill "$curl_pid" 2>/dev/null || true
+        [ -n "$awk_pid" ] && kill "$awk_pid" 2>/dev/null || true
+        [ -n "$zenity_pid" ] && kill "$zenity_pid" 2>/dev/null || true
+        exec 3>&- 4<&- 5>&- 6<&- 2>/dev/null || true
+        rm -rf "$dir" "$dest"
+        exit 130
+    ' INT TERM
+
+    # Open both FIFOs synchronously in the parent so neither child can block
+    # or lose buffered data if the other exits immediately.
+    exec 3<>"$zenity_fifo"
+    exec 4<"$zenity_fifo"
+    zenity --progress \
+        --class=com.virtualdj.VirtualDJ \
+        --window-icon=/app/share/icons/hicolor/scalable/apps/com.virtualdj.VirtualDJ.svg \
+        --title="VirtualDJ" \
+        --text="Connecting to virtualdj.com…" \
+        --percentage=0 \
+        --width=460 \
+        --auto-close \
+        <&4 2>"$dir/zenity.err" 3>&- 4<&- &
+    zenity_pid=$!
+    exec 4<&-
+
+    exec 5<>"$curl_fifo"
+    exec 6<"$curl_fifo"
+    gawk -v RS='[\r\n]+' '
+        function fmt(s) {
+            if (s ~ /[kK]$/) return substr(s, 1, length(s) - 1) " KB"
+            if (s ~ /[MGTP]$/) return substr(s, 1, length(s) - 1) " " substr(s, length(s)) "B"
+            return s " B"
+        }
+        /^[[:space:]]*%/ || /^[[:space:]]*Dload[[:space:]]+Upload/ { next }
+        /^[[:space:]]*[0-9]+[[:space:]]+[0-9]/ && NF >= 9 {
+            pct = $1 + 0
+            total = $2
+            rcvd = $4
+            speed = ($NF != "0") ? $NF : ($7 != "0" ? $7 : "")
+            left = (NF >= 12 && $11 ~ /^[0-9]+:[0-9:]+$/ && $11 != "00:00" && $11 != "0:00:00") ? $11 : ""
+            if (total == "0") {
+                if (rcvd == "0") next
+                msg = "# Downloading VirtualDJ installer… " fmt(rcvd)
+                if (speed != "") msg = msg " (" fmt(speed) "/s)"
+                print msg
+                fflush()
+                next
+            }
+            if (pct > 100) next
+            # Keep below 100 until curl exits cleanly, so redirects or final flushes
+            # cannot trigger --auto-close prematurely.
+            if (pct >= 100) pct = 99
+            msg = "# Downloading VirtualDJ installer… " fmt(rcvd) " / " fmt(total)
+            if (speed != "") {
+                msg = msg " (" fmt(speed) "/s" (left != "" ? ", " left " left" : "") ")"
+            }
+            print msg
+            print pct
+            fflush()
+            next
+        }
+        /^Warning:.*Will retry/ {
+            print > "/dev/stderr"
+            print "# Connection interrupted, retrying…"
+            fflush()
+            next
+        }
+        /[^[:space:]]/ { print > "/dev/stderr" }
+    ' <&6 >&3 3>&- 5>&- 6<&- &
+    awk_pid=$!
+    exec 6<&-
+
+    curl -fL --retry 3 -o "$dest" "$url" 2>&5 3>&- 5>&- &
+    curl_pid=$!
+    exec 5>&-
+
+    local finished_pid="" rc=0
+    wait -n -p finished_pid "$curl_pid" "$zenity_pid" || rc=$?
+
+    if [ "$finished_pid" = "$zenity_pid" ]; then
+        kill "$curl_pid" "$awk_pid" 2>/dev/null || true
+        wait "$curl_pid" "$awk_pid" 2>/dev/null || true
+        exec 3>&-
+        local fallback=0
+        grep -q 'cannot open display' "$dir/zenity.err" 2>/dev/null && fallback=1
+        rm -rf "$dir" "$dest"
+        trap - INT TERM
+        if [ "$fallback" -eq 1 ]; then
+            notify "Downloading VirtualDJ" "Fetching the latest installer from virtualdj.com…"
+            if ! curl -fL --retry 3 -o "$dest" "$url"; then
+                rm -f "$dest"
+                return 1
+            fi
+            return 0
+        fi
+        return 130
+    fi
+
+    # curl finished first
+    wait "$awk_pid" 2>/dev/null || true
+
+    if [ "$rc" -eq 0 ]; then
+        printf '# Download complete.\n100\n' >&3 2>/dev/null || true
+        exec 3>&-
+        wait "$zenity_pid" 2>/dev/null || true
+        rm -rf "$dir"
+        trap - INT TERM
+        return 0
+    fi
+
+    kill "$zenity_pid" 2>/dev/null || true
+    exec 3>&-
+    wait "$zenity_pid" 2>/dev/null || true
+    rm -rf "$dir" "$dest"
+    trap - INT TERM
+    return "$rc"
+}
+
 install_vdj() {
     local msi="${1:-}" downloaded=
     if [ -z "$msi" ]; then
         msi="$XDG_CACHE_HOME/virtualdj-installer.msi"
-        notify "Downloading VirtualDJ" "Fetching the latest installer from virtualdj.com…"
-        if ! curl -fL --retry 3 -o "$msi.part" "$VDJ_DL_URL"; then
+        local dl_rc=0
+        download_vdj "$VDJ_DL_URL" "$msi.part" || dl_rc=$?
+        if [ "$dl_rc" -eq 130 ]; then
+            echo "virtualdj: Download cancelled" >&2
+            exit 0
+        elif [ "$dl_rc" -ne 0 ]; then
             notify "VirtualDJ download failed" "Check your connection, or run: flatpak run com.virtualdj.VirtualDJ --install /path/to/installer.msi"
             exit 1
         fi
