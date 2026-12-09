@@ -19,8 +19,9 @@ REGEDIT4
 [HKEY_CURRENT_USER\Control Panel\Desktop]
 "FontSmoothing"="2"
 "FontSmoothingType"=dword:00000002
-"FontSmoothingGradient"=dword:00000001
+"FontSmoothingGamma"=dword:00000578
 "FontSmoothingOrientation"=dword:00000001
+"FontSmoothingGradient"=-
 
 ; Default audio driver order (PulseAudio/PipeWire first); drops overrides left
 ; over from troubleshooting

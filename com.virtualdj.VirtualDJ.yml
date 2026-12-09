@@ -85,6 +85,7 @@ modules:
           - patches/wine/0006-winewayland-Hand-app-driven-window-resizes-over-to-t.patch
           - patches/wine/0007-winewayland-Move-windows-to-the-monitor-their-surfac.patch
           - patches/wine/0008-msi-Fail-instead-of-hanging-when-custom-action-serve.patch
+          - patches/wine/0009-dwrite-Ignore-embedded-bitmaps-for-scalable-fonts.patch
 
   # ASIO driver that talks to PipeWire through its JACK API
   - name: wineasio
@@ -126,6 +127,7 @@ modules:
     build-commands:
       - install -Dm755 virtualdj.sh /app/bin/virtualdj
       - install -Dm644 -t /app/share/virtualdj-flatpak wine-fixes.reg
+      - install -Dm644 fontconfig.conf /app/etc/fonts/local.conf
       - install -Dm644 com.virtualdj.VirtualDJ.desktop -t /app/share/applications
       - install -Dm644 com.virtualdj.VirtualDJ.svg -t /app/share/icons/hicolor/scalable/apps
       - install -Dm644 com.virtualdj.VirtualDJ.metainfo.xml -t /app/share/metainfo
@@ -134,6 +136,8 @@ modules:
         path: launcher/virtualdj.sh
       - type: file
         path: data/wine-fixes.reg
+      - type: file
+        path: data/fontconfig.conf
       - type: file
         path: data/com.virtualdj.VirtualDJ.desktop
       - type: file

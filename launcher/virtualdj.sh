@@ -19,7 +19,7 @@ set -euo pipefail
 
 DATA=/app/share/virtualdj-flatpak
 # Bump when wine-fixes.reg or the bundled DLLs change, so existing prefixes get updated
-FIXES_VERSION=5
+FIXES_VERSION=6
 VDJ_DL_URL=https://virtualdj.com/download/pc
 
 export WINEPREFIX="${WINEPREFIX:-$XDG_DATA_HOME/wine}"
