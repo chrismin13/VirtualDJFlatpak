@@ -105,7 +105,8 @@ flatpak install flathub org.freedesktop.Sdk//25.08 org.freedesktop.Platform//25.
 ```
 
 Building Wine from scratch takes ~20 minutes; subsequent rebuilds reuse `ccache`
-in `.flatpak-builder/`.
+in `.flatpak-builder/`. Run `./uninstall.sh` to remove the local install along
+with its app data (`~/.var/app/com.virtualdj.VirtualDJ`) for a clean reinstall.
 
 ## Troubleshooting
 
