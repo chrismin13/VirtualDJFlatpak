@@ -84,6 +84,7 @@ modules:
           - patches/wine/0005-winewayland-Hand-app-driven-window-drags-over-to-the.patch
           - patches/wine/0006-winewayland-Hand-app-driven-window-resizes-over-to-t.patch
           - patches/wine/0007-winewayland-Move-windows-to-the-monitor-their-surfac.patch
+          - patches/wine/0008-msi-Fail-instead-of-hanging-when-custom-action-serve.patch
 
   # ASIO driver that talks to PipeWire through its JACK API
   - name: wineasio

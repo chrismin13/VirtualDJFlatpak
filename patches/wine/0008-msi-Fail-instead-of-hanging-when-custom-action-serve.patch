@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Wed, 9 Dec 2026 13:50:00 +0200
+Subject: [PATCH] msi: Fail instead of hanging when custom action server fails
+ to start.
+
+custom_start_server() did not check the return value of CreateProcessAsUserW()
+and immediately called blocking ConnectNamedPipe(). On a 64-bit-only Wine build
+without syswow64\msiexec.exe, running any 32-bit DLL custom action (such as
+WiX's WixShellExec on the VirtualDJ installer's "Launch VirtualDJ" button)
+deadlocked the installer UI thread forever.
+
+Check CreateProcessAsUserW(), clean up the pipe on failure, and bail out of
+do_msidbCustomActionTypeDll() if custom_start_server() fails.
+---
+--- a/dlls/msi/custom.c
++++ b/dlls/msi/custom.c
+@@ -594,6 +594,8 @@
+     HANDLE token;
+     void *cookie;
+     HANDLE pipe;
++    DWORD err;
++    BOOL ret;
+ 
+     if ((arch == SCS_32BIT_BINARY && package->custom_server_32_process) ||
+         (arch == SCS_64BIT_BINARY && package->custom_server_64_process))
+@@ -620,16 +622,36 @@
+     if (is_wow64 && arch == SCS_64BIT_BINARY)
+     {
+         Wow64DisableWow64FsRedirection(&cookie);
+-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
++        ret = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
++        err = GetLastError();
+         Wow64RevertWow64FsRedirection(cookie);
+     }
+     else
+-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
++    {
++        ret = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
++        err = GetLastError();
++    }
+ 
+     if (token) CloseHandle(token);
+ 
++    if (!ret)
++    {
++        ERR("failed to start custom action server %s: %lu\n", debugstr_w(path), err);
++        CloseHandle(pipe);
++        return err ? err : ERROR_FUNCTION_FAILED;
++    }
++
+     CloseHandle(pi.hThread);
+ 
++    if (!ConnectNamedPipe(pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED)
++    {
++        err = GetLastError();
++        ERR("failed to connect to custom action server: %lu\n", err);
++        CloseHandle(pi.hProcess);
++        CloseHandle(pipe);
++        return err ? err : ERROR_FUNCTION_FAILED;
++    }
++
+     if (arch == SCS_32BIT_BINARY)
+     {
+         package->custom_server_32_process = pi.hProcess;
+@@ -641,12 +663,6 @@
+         package->custom_server_64_pipe = pipe;
+     }
+ 
+-    if (!ConnectNamedPipe(pipe, NULL))
+-    {
+-        ERR("failed to connect to custom action server: %lu\n", GetLastError());
+-        return GetLastError();
+-    }
+-
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -818,7 +834,11 @@
+         return NULL;
+     }
+ 
+-    custom_start_server(package, info->arch);
++    if (custom_start_server(package, info->arch))
++    {
++        free_custom_action_data( info );
++        return NULL;
++    }
+ 
+     info->handle = CreateThread(NULL, 0, custom_client_thread, info, 0, NULL);
+     if (!info->handle)
