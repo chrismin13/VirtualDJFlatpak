@@ -4,25 +4,31 @@ Runs the Windows version of [VirtualDJ](https://www.virtualdj.com/) in a Flatpak
 sandbox. Nothing proprietary is bundled: the official installer is downloaded
 from virtualdj.com on first launch.
 
+## Install
+
+Download **[com.virtualdj.VirtualDJ.flatpakref](https://vdjflatpak.chrismin13.com/com.virtualdj.VirtualDJ.flatpakref)**
+to install via GNOME Software / KDE Discover, or run:
+
+```sh
+flatpak install --user https://vdjflatpak.chrismin13.com/com.virtualdj.VirtualDJ.flatpakref
+```
+
+This subscribes you to automatic Flatpak updates (`flatpak update` / your software
+center) for the Wine wrapper. Start VirtualDJ from your app menu; the first launch
+downloads the official installer (~560 MB) and runs it. VirtualDJ's own updater
+works afterwards.
+
+Standalone `.flatpak` bundles (without wrapper auto-updates) are also attached to
+[GitHub Releases](https://github.com/chrismin13/VirtualDJFlatpak/releases/latest).
+
+## What's inside
+
 | Component | Why |
 |---|---|
-| Wine 11.20 (development), 64-bit, with 2 [patches](patches/wine) | Its Wayland driver does per-monitor fractional scaling |
+| Wine 11.20 (development), 64-bit, with [patches](patches/wine) | Its Wayland driver does per-monitor fractional scaling |
 | DXVK 3.1.1 | D3D11 skin and video rendering on Vulkan |
 | VKD3D-Proton 3.0.1 | D3D12, used by GPU stem separation (ONNX Runtime + DirectML) |
 | WineASIO 1.3.0 | Low-latency ASIO output through PipeWire's JACK API |
-
-## Build and install
-
-```sh
-sudo dnf install flatpak-builder   # or your distro's equivalent
-flatpak install flathub org.freedesktop.Sdk//25.08 org.freedesktop.Platform//25.08 \
-    org.freedesktop.Sdk.Extension.mingw-w64//25.08
-flatpak-builder --user --install --force-clean --jobs=10 build-dir com.virtualdj.VirtualDJ.yml
-```
-
-Building Wine takes ~20 minutes. Start VirtualDJ from your app menu; the first
-launch downloads the installer (~560 MB) and runs it. VirtualDJ's own updater
-works afterwards.
 
 ## What it fixes, and why
 
@@ -74,7 +80,8 @@ dedicated GPU may work; that is untested.
   readable by your user. Install the udev rule once:
 
   ```sh
-  sudo cp udev/70-dj-controllers.rules /etc/udev/rules.d/
+  sudo curl -fsSL https://raw.githubusercontent.com/chrismin13/VirtualDJFlatpak/main/udev/70-dj-controllers.rules \
+    -o /etc/udev/rules.d/70-dj-controllers.rules
   sudo udevadm control --reload && sudo udevadm trigger
   ```
 
@@ -91,6 +98,18 @@ removable drives (`/run/media`, `/media`, `/mnt`). To add another folder:
 ```sh
 flatpak override --user --filesystem=/path/to/music com.virtualdj.VirtualDJ
 ```
+
+## Build from source
+
+```sh
+sudo dnf install flatpak-builder   # or your distro's equivalent
+flatpak install flathub org.freedesktop.Sdk//25.08 org.freedesktop.Platform//25.08 \
+    org.freedesktop.Sdk.Extension.mingw-w64//25.08
+./build.sh
+```
+
+Building Wine from scratch takes ~20 minutes; subsequent rebuilds reuse `ccache`
+in `.flatpak-builder/`.
 
 ## Troubleshooting
 
