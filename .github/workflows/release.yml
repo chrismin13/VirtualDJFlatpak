@@ -51,7 +51,7 @@ jobs:
           bundle: com.virtualdj.VirtualDJ.flatpak
           artifact-name: virtualdj-flatpak
           branch: ${{ env.BRANCH }}
-          repo-dir: site/repo
+          repo-dir: repo
           gpg-sign: ${{ steps.gpg.outputs.key_id }}
 
       - name: Finalize Flatpak repository and Pages site
@@ -59,6 +59,8 @@ jobs:
           GPG_KEY_ID: ${{ steps.gpg.outputs.key_id }}
         run: |
           set -euo pipefail
+          mkdir -p site
+          mv repo site/repo
           flatpak build-update-repo \
             --gpg-sign="$GPG_KEY_ID" \
             --generate-static-deltas \
