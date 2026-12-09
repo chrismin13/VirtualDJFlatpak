@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VirtualDJ Flatpak <local@localhost>
+Date: Wed, 9 Dec 2026 17:20:00 +0200
+Subject: [PATCH] imm32: Preserve active window when switching back to a cached IME layout.
+
+When switching keyboard layouts (for example between the regular layout and
+the Wayland IME HKL as windows gain/lose focus), imc_select_ime() restores
+the cached INPUTCONTEXT for the target HKL with `imc->IMC = *ctx`. Unlike
+ime_save_input_context(), this overwrote `imc->IMC.hWnd` with whichever
+window happened to be focused the last time that HKL was active (including
+a different window or a since-destroyed dialog window), causing subsequent
+WM_IME_COMPOSITION messages to be sent to the wrong or dead HWND.
+
+Preserve the current `imc->IMC.hWnd` when restoring a cached INPUTCONTEXT.
+---
+diff --git a/dlls/imm32/imm.c b/dlls/imm32/imm.c
+index b7aeb47..3981b28 100644
+--- a/dlls/imm32/imm.c
++++ b/dlls/imm32/imm.c
+@@ -665,7 +665,12 @@ static struct ime *imc_select_ime( struct imc *imc )
+     {
+         INPUTCONTEXT *ctx;
+ 
+-        if ((ctx = ime_find_input_context( imc->ime, imc->handle ))) imc->IMC = *ctx;
++        if ((ctx = ime_find_input_context( imc->ime, imc->handle )))
++        {
++            HWND hwnd = imc->IMC.hWnd;
++            imc->IMC = *ctx;
++            if (hwnd) imc->IMC.hWnd = hwnd;
++        }
+         else ime_save_input_context( imc->ime, imc->handle, &imc->IMC );
+ 
+         imc->ime->pImeSelect( imc->handle, TRUE );

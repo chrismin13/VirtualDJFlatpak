@@ -90,6 +90,7 @@ modules:
           - patches/wine/0011-win32u-Implement-WM_TOUCH-support.patch
           - patches/wine/0012-winewayland-Do-not-enable-text-input-unconditionally.patch
           - patches/wine/0013-winewayland-Do-not-call-update_client_surfaces-under-win_data_mutex.patch
+          - patches/wine/0014-imm32-Preserve-active-window-when-switching-IME-layouts.patch
 
   # ASIO driver that talks to PipeWire through its JACK API
   - name: wineasio
